@@ -6,6 +6,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.TemporalP;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.TemporalPageRank;
+import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.ExternalTemporalRangeIndexStrategy;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
 import org.apache.tinkerpop.gremlin.structure.temporal.Lifetime;
@@ -178,6 +179,63 @@ public class JanusGraphParityTest {
             jg.tx().commit();
             Edge trimmed = gj.V().has("person", "name", "a").outE("contact").where(__.inV().has("name", "d")).next();
             assertEquals("750:800", Lifetime.fromProperties(trimmed).toTemporalIntervalsString());
+        } finally {
+            jg.close();
+            tg.close();
+        }
+    }
+
+    @Test
+    public void testExternalTemporalRangeIndexStrategyOnJanusGraph() throws Exception {
+        File dbDir = tmp.newFolder("jg_ext_idx_db");
+        JanusGraph jg = openBerkeley(dbDir);
+        TinkerGraph tg = TinkerGraph.open();
+        try {
+            GraphTraversalSource gjRaw = jg.traversal();
+            GraphTraversalSource gt = tg.traversal();
+
+            Vertex ja = gjRaw.addV("person").property("name", "a").lifetime(100L, 1000L).next();
+            Vertex jb = gjRaw.addV("person").property("name", "b").lifetime(100L, 1000L).next();
+            Vertex jc = gjRaw.addV("person").property("name", "c").lifetime(100L, 1000L).next();
+            gjRaw.addE("contact").from(ja).to(jb).lifetime(120L, 220L).addInterval(600L, 700L).iterate();
+            gjRaw.addE("contact").from(jb).to(jc).lifetime(500L, 620L).iterate();
+            gjRaw.addE("contact").from(ja).to(jc).lifetime(750L, 850L).iterate();
+            jg.tx().commit();
+
+            Vertex ta = gt.addV("person").property("name", "a").lifetime(100L, 1000L).next();
+            Vertex tb = gt.addV("person").property("name", "b").lifetime(100L, 1000L).next();
+            Vertex tc = gt.addV("person").property("name", "c").lifetime(100L, 1000L).next();
+            gt.addE("contact").from(ta).to(tb).lifetime(120L, 220L).addInterval(600L, 700L).iterate();
+            gt.addE("contact").from(tb).to(tc).lifetime(500L, 620L).iterate();
+            gt.addE("contact").from(ta).to(tc).lifetime(750L, 850L).iterate();
+
+            GraphTraversalSource gjOpt = jg.traversal().withStrategies(
+                    ExternalTemporalRangeIndexStrategy.build().create());
+
+            Lifetime ref = Lifetime.from(450L, 650L);
+            // 1. Verify exact parity on temporalDuring(ANY), temporalBefore(ALL), and fused .or()
+            assertEquals(
+                    gt.E().temporalDuring(ref).with(Temporal.ANY).count().next(),
+                    gjOpt.E().temporalDuring(ref).with(Temporal.ANY).count().next());
+            assertEquals(
+                    gt.E().temporalBefore(ref).count().next(),
+                    gjOpt.E().temporalBefore(ref).count().next());
+            assertEquals(
+                    gt.E().or(
+                            __.temporalBefore(ref).with(Temporal.ANY),
+                            __.temporalMeets(ref).with(Temporal.ANY),
+                            __.temporalOverlaps(ref).with(Temporal.ANY)
+                    ).count().next(),
+                    gjOpt.E().or(
+                            __.temporalBefore(ref).with(Temporal.ANY),
+                            __.temporalMeets(ref).with(Temporal.ANY),
+                            __.temporalOverlaps(ref).with(Temporal.ANY)
+                    ).count().next());
+
+            // 2. Verify JanusGraphStepStrategy automatically absorbed injected startTime/endTime bounds
+            String plan = gjOpt.E().temporalDuring(ref).with(Temporal.ANY).explain().toString();
+            assertTrue("Expected ExternalTemporalRangeIndexStrategy to inject startTime into JanusGraphStep:\n" + plan,
+                    plan.contains("JanusGraphStep") && plan.contains(Lifetime.START_TIME) && plan.contains(Lifetime.END_TIME));
         } finally {
             jg.close();
             tg.close();

@@ -88,6 +88,8 @@ gremlin-temporal-translator-poc/
         ├── JanusGraphPersistentBenchmark.java          # Table XII: Unmodified JanusGraph (Cassandra 4.1 CQL / BDB JE) vs TinkerGraph
         ├── TemporalPathSemanticsBenchmark.java         # Figure 5: Continuous, Pairwise-Continuous, Sequential paths (depths 2–5)
         ├── OlapAndPathBaselineBenchmark.java           # Additional: 2-hop sack() baseline
+        ├── OlapLargeGraphScalingBenchmark.java         # Table: Large-vertex SF30 OLAP scaling (165K V, 1M E)
+        ├── LdbcRawSf1HeterogeneousBenchmark.java       # Full untrimmed LDBC SNB raw SF1 (3.73M V, 21.14M E, 8 V / 15 E labels)
         └── TemporalLifetimeStorageBenchmark.java       # lifetime() storage read/write comparison
 ├── glv-clients/
 │   ├── python_bench.py                     # Table XI: Python 3.12 GLV client (GraphBinary v1)
@@ -103,6 +105,43 @@ gremlin-temporal-translator-poc/
 ```
 
 ## Quick Start
+
+### Downloading Official Datasets (With Intervals)
+
+1. **Full Untrimmed LDBC SNB `snb-raw` (SF1 / SF3 / SF10) with `[creationDate, deletionDate)` intervals:**
+   The Graph Data Council (LDBC) hosts official `ldbc_snb_datagen_spark` **`raw`-mode** datasets—containing all 18 tables (8 vertex labels, 15 edge labels) with explicit `creationDate` and `deletionDate` timestamps on all dynamic entities and edges—on Cloudflare R2 (`https://ldbcouncil.org/datasets/`):
+   - SF1 (~3.73M vertices, ~21.14M edges): `https://datasets.ldbcouncil.org/snb-raw-ducklake/sf1.ducklake`
+   - SF3 (~11M vertices, ~63M edges): `https://datasets.ldbcouncil.org/snb-raw-ducklake/sf3.ducklake`
+   - SF10 (~37M vertices, ~210M edges): `https://datasets.ldbcouncil.org/snb-raw-ducklake/sf10.ducklake`
+
+   Export all 18 tables to pipe-delimited CSVs under `datasets/ldbc_snb_raw_sf1/` using [DuckDB](https://duckdb.org/) (`v1.4+`):
+   ```bash
+   mkdir -p datasets/ldbc_snb_raw_sf1
+   duckdb -c "
+     INSTALL ducklake; LOAD ducklake;
+     ATTACH 'ducklake:https://datasets.ldbcouncil.org/snb-raw-ducklake/sf1.ducklake' AS sf1 (READ_ONLY);
+     USE sf1;
+     COPY (SELECT id, type, name, LocationPlaceId FROM Organisation) TO 'datasets/ldbc_snb_raw_sf1/Organisation.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT id, name, type, PartOfPlaceId FROM Place) TO 'datasets/ldbc_snb_raw_sf1/Place.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT id, name, TypeTagClassId FROM Tag) TO 'datasets/ldbc_snb_raw_sf1/Tag.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT id, name, SubclassOfTagClassId FROM TagClass) TO 'datasets/ldbc_snb_raw_sf1/TagClass.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, explicitlyDeleted, id, LocationCityId FROM Person) TO 'datasets/ldbc_snb_raw_sf1/Person.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, explicitlyDeleted, id, ModeratorPersonId FROM Forum) TO 'datasets/ldbc_snb_raw_sf1/Forum.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, explicitlyDeleted, id, CreatorPersonId, ContainerForumId, LocationCountryId FROM Post) TO 'datasets/ldbc_snb_raw_sf1/Post.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, explicitlyDeleted, id, CreatorPersonId, LocationCountryId, ParentPostId, ParentCommentId FROM Comment) TO 'datasets/ldbc_snb_raw_sf1/Comment.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, explicitlyDeleted, Person1Id, Person2Id FROM Person_knows_Person) TO 'datasets/ldbc_snb_raw_sf1/Person_knows_Person.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, explicitlyDeleted, ForumId, PersonId FROM Forum_hasMember_Person) TO 'datasets/ldbc_snb_raw_sf1/Forum_hasMember_Person.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, ForumId, TagId FROM Forum_hasTag_Tag) TO 'datasets/ldbc_snb_raw_sf1/Forum_hasTag_Tag.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, personId, interestId FROM Person_hasInterest_Tag) TO 'datasets/ldbc_snb_raw_sf1/Person_hasInterest_Tag.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, explicitlyDeleted, PersonId, PostId FROM Person_likes_Post) TO 'datasets/ldbc_snb_raw_sf1/Person_likes_Post.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, explicitlyDeleted, PersonId, CommentId FROM Person_likes_Comment) TO 'datasets/ldbc_snb_raw_sf1/Person_likes_Comment.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, PersonId, UniversityId, classYear FROM Person_studyAt_University) TO 'datasets/ldbc_snb_raw_sf1/Person_studyAt_University.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, PersonId, CompanyId, workFrom FROM Person_workAt_Company) TO 'datasets/ldbc_snb_raw_sf1/Person_workAt_Company.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, PostId, TagId FROM Post_hasTag_Tag) TO 'datasets/ldbc_snb_raw_sf1/Post_hasTag_Tag.csv' (HEADER, DELIMITER '|');
+     COPY (SELECT epoch_ms(creationDate) AS creationMs, epoch_ms(deletionDate) AS deletionMs, CommentId, TagId FROM Comment_hasTag_Tag) TO 'datasets/ldbc_snb_raw_sf1/Comment_hasTag_Tag.csv' (HEADER, DELIMITER '|');
+   "
+   ```
+2. **OpenSky Flight Corpus (46 monthly CSVs, 2019–2022):** Available on Zenodo ([DOI: 10.5281/zenodo.7323875](https://zenodo.org/records/7323875) / Strohmeier et al., 2021); unpack `flightlist_*.csv` into `datasets/`.
 
 ### Prerequisites
 
