@@ -11,6 +11,7 @@ import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
 import org.apache.tinkerpop.gremlin.structure.temporal.Lifetime;
+import org.apache.tinkerpop.gremlin.tinkergraph.process.traversal.strategy.optimization.TemporalIndexOptimizationStrategy;
 import org.apache.tinkerpop.gremlin.tinkergraph.structure.TinkerGraph;
 import org.dfpl.chronograph.common.TemporalRelation;
 import org.dfpl.chronograph.crud.memory.ChronoEdge;
@@ -124,7 +125,9 @@ public class IndexSelectivityTradeoffBenchmark implements BenchmarkTask {
         final TinkerGraph iGraph = indexedGraph;
         final ChronoGraph chronoGraph = buildChronoGraph(lifetimes);
         final GraphTraversalSource gUnindexed = uGraph.traversal();
-        final GraphTraversalSource gIndexed = iGraph.traversal();
+        final GraphTraversalSource gIndexed = iGraph.traversal(); // Default: Cost-Based Idx (costBased=true)
+        final GraphTraversalSource gRuleIdx = iGraph.traversal()
+                .withStrategies(TemporalIndexOptimizationStrategy.build().costBased(false).create());
 
         // Promote all 3 live graphs into old-gen ONCE before C2 JIT and G1GC young-gen warmup
         gcStabilize();
@@ -140,6 +143,7 @@ public class IndexSelectivityTradeoffBenchmark implements BenchmarkTask {
             TimePeriod warmRefPeriod = new TimePeriod(warmStart, warmEnd);
             for (int w = 0; w < GLOBAL_WARMUP_ITERS; w++) {
                 sink = gIndexed.E().hasLabel("event").temporalDuring(warmRefLt).with(Temporal.ANY).count().next();
+                sink = gRuleIdx.E().hasLabel("event").temporalDuring(warmRefLt).with(Temporal.ANY).count().next();
                 sink = gUnindexed.E().hasLabel("event").temporalDuring(warmRefLt).with(Temporal.ANY).count().next();
                 sink = countDirect(uGraph, warmRefLt, Temporal.during);
                 sink = countChronoGraphNatRel(chronoGraph, warmRefPeriod, TemporalRelation.during);
@@ -157,11 +161,11 @@ public class IndexSelectivityTradeoffBenchmark implements BenchmarkTask {
             sink = countChronoGraphLoop(chronoGraph, primePeriod, TemporalRelation.during);
         }
 
-        // Part 2: Query Selectivity Crossover (8 selectivities x 5 columns)
+        // Part 2: Query Selectivity Crossover (8 selectivities x 6 columns)
         System.out.println("\n--- Part 2: Query Selectivity Crossover (Operator: temporalDuring, ANY; median of " + BENCHMARK_ITERS + " runs) ---");
-        System.out.printf("%-10s %10s %13s %14s %13s %12s %12s %12s %12s%n",
-                "Select.", "Matches", "TPop Idx", "TPop Unidx", "TPop Direct", "CG NatRel", "CG Loop", "Idx/Unidx", "Idx/CG");
-        System.out.println("-".repeat(116));
+        System.out.printf("%-10s %10s %13s %13s %14s %13s %12s %12s %12s%n",
+                "Select.", "Matches", "Cost-Idx", "Rule-Idx", "TPop Unidx", "TPop Direct", "CG NatRel", "CG Loop", "Rule/Cost");
+        System.out.println("-".repeat(120));
 
         try {
             for (int sIdx = 0; sIdx < SELECTIVITY_FRACTIONS.length; sIdx++) {
@@ -175,44 +179,47 @@ public class IndexSelectivityTradeoffBenchmark implements BenchmarkTask {
                 Lifetime refLt = Lifetime.from(queryStart, queryEnd);
                 TimePeriod refPeriod = new TimePeriod(queryStart, queryEnd);
 
-                // Verify exact match-count parity across all 5 methods
+                // Verify exact match-count parity across all 6 methods
                 long cIdx = gIndexed.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next();
+                long cRule = gRuleIdx.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next();
                 long cUnidx = gUnindexed.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next();
                 long cDirect = countDirect(uGraph, refLt, Temporal.during);
                 long cCgNat = countChronoGraphNatRel(chronoGraph, refPeriod, TemporalRelation.during);
                 long cCgLoop = countChronoGraphLoop(chronoGraph, refPeriod, TemporalRelation.during);
 
-                if (cIdx != cUnidx || cUnidx != cDirect || cDirect != cCgNat || cCgNat != cCgLoop) {
+                if (cIdx != cRule || cIdx != cUnidx || cUnidx != cDirect || cDirect != cCgNat || cCgNat != cCgLoop) {
                     throw new IllegalStateException(String.format(
-                            "Selectivity parity mismatch at %s: Indexed=%d, Unindexed=%d, Direct=%d, CG NatRel=%d, CG Loop=%d",
-                            label, cIdx, cUnidx, cDirect, cCgNat, cCgLoop));
+                            "Selectivity parity mismatch at %s: CostIdx=%d, RuleIdx=%d, Unindexed=%d, Direct=%d, CG NatRel=%d, CG Loop=%d",
+                            label, cIdx, cRule, cUnidx, cDirect, cCgNat, cCgLoop));
                 }
 
                 // Per-tier warmup (no System.gc() afterward so G1GC stays at steady-state young-gen sizing)
                 for (int w = 0; w < TIER_WARMUP_ITERS; w++) {
                     sink = gIndexed.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next();
+                    sink = gRuleIdx.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next();
                     sink = gUnindexed.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next();
                     sink = countDirect(uGraph, refLt, Temporal.during);
                     sink = countChronoGraphNatRel(chronoGraph, refPeriod, TemporalRelation.during);
                     sink = countChronoGraphLoop(chronoGraph, refPeriod, TemporalRelation.during);
                 }
 
-                double[] idxStats    = measureMedianAndIqrMs(() -> gIndexed.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next(), BENCHMARK_ITERS);
+                double[] costStats   = measureMedianAndIqrMs(() -> gIndexed.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next(), BENCHMARK_ITERS);
+                double[] ruleStats   = measureMedianAndIqrMs(() -> gRuleIdx.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next(), BENCHMARK_ITERS);
                 double[] unidxStats  = measureMedianAndIqrMs(() -> gUnindexed.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next(), BENCHMARK_ITERS);
                 double[] directStats = measureMedianAndIqrMs(() -> countDirect(uGraph, refLt, Temporal.during), BENCHMARK_ITERS);
                 double[] cgNatStats  = measureMedianAndIqrMs(() -> countChronoGraphNatRel(chronoGraph, refPeriod, TemporalRelation.during), BENCHMARK_ITERS);
                 double[] cgLoopStats = measureMedianAndIqrMs(() -> countChronoGraphLoop(chronoGraph, refPeriod, TemporalRelation.during), BENCHMARK_ITERS);
 
-                double idxMs = idxStats[0], unidxMs = unidxStats[0], directMs = directStats[0], cgNatMs = cgNatStats[0], cgLoopMs = cgLoopStats[0];
-                double maxRelIqr = Math.max(idxStats[1] / Math.max(idxMs, 1e-6),
-                        Math.max(unidxStats[1] / Math.max(unidxMs, 1e-6),
-                                Math.max(directStats[1] / Math.max(directMs, 1e-6),
-                                        Math.max(cgNatStats[1] / Math.max(cgNatMs, 1e-6), cgLoopStats[1] / Math.max(cgLoopMs, 1e-6)))));
+                double costMs = costStats[0], ruleMs = ruleStats[0], unidxMs = unidxStats[0], directMs = directStats[0], cgNatMs = cgNatStats[0], cgLoopMs = cgLoopStats[0];
+                double maxRelIqr = Math.max(costStats[1] / Math.max(costMs, 1e-6),
+                        Math.max(ruleStats[1] / Math.max(ruleMs, 1e-6),
+                                Math.max(unidxStats[1] / Math.max(unidxMs, 1e-6),
+                                        Math.max(directStats[1] / Math.max(directMs, 1e-6),
+                                                Math.max(cgNatStats[1] / Math.max(cgNatMs, 1e-6), cgLoopStats[1] / Math.max(cgLoopMs, 1e-6))))));
 
-                double spUnidx = unidxMs / Math.max(idxMs, 0.0001);
-                double spCg    = cgNatMs / Math.max(idxMs, 0.0001);
-                System.out.printf("%-10s %10d %10.2f ms %11.2f ms %10.2f ms %9.2f ms %9.2f ms %11.2fx %11.2fx  (maxRelIQR=%.1f%%)%n",
-                        label, cIdx, idxMs, unidxMs, directMs, cgNatMs, cgLoopMs, spUnidx, spCg, maxRelIqr * 100.0);
+                double ruleOverCost = ruleMs / Math.max(costMs, 0.0001);
+                System.out.printf("%-10s %10d %10.2f ms %10.2f ms %11.2f ms %10.2f ms %9.2f ms %9.2f ms %11.2fx  (maxRelIQR=%.1f%%)%n",
+                        label, cIdx, costMs, ruleMs, unidxMs, directMs, cgNatMs, cgLoopMs, ruleOverCost, maxRelIqr * 100.0);
             }
         } finally {
             try {

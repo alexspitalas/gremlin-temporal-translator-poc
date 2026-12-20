@@ -9,6 +9,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.Temporal;
 import org.apache.tinkerpop.gremlin.process.traversal.TemporalP;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
+import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.TemporalAlgebraicOptimizationStrategy;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
@@ -126,6 +127,7 @@ public class TTinkerPopCapabilitiesScalingBenchmark implements BenchmarkTask {
                                    List<PathRow> pathRows) {
         TinkerGraph graph = TinkerGraph.open();
         GraphTraversalSource g = graph.traversal();
+        GraphTraversalSource gUnfused = graph.traversal().withoutStrategies(TemporalAlgebraicOptimizationStrategy.class);
         Random rng = new Random(42L + numEdges);
 
         int numVertices = Math.max(500, numEdges / 20);
@@ -177,19 +179,34 @@ public class TTinkerPopCapabilitiesScalingBenchmark implements BenchmarkTask {
         // A (4,4)-relation in Pi(4,4): first interval before refMulti2 (0,0), second interval after first sub-interval (4,4)
         GeneralizedRelation rel44 = new GeneralizedRelation(4, 4, 0, 0, 4, 4);
 
-        // Verify parity between Ligozat Convex [precedes, overlaps] and Multi-Branch .or(before, meets, overlaps)
-        // Using single-interval reference & ANY quantifier
+        // Verify parity between Ligozat Convex [precedes, overlaps], Unfused .or(), and Auto-Fused .or()
         long convexCount = g.E().hasLabel("event")
                 .has(Lifetime.TEMPORAL_INTERVALS, TemporalP.between(Temporal.precedes, Temporal.overlaps, refSingle).any())
                 .count().next();
-        long orCount = g.E().hasLabel("event")
+        long unfusedOrCount = gUnfused.E().hasLabel("event")
                 .or(
                         __.temporalBefore(refSingle).with(Temporal.ANY),
                         __.temporalMeets(refSingle).with(Temporal.ANY),
                         __.temporalOverlaps(refSingle).with(Temporal.ANY)
                 ).count().next();
-        if (convexCount != orCount) {
-            throw new IllegalStateException("Ligozat convex parity mismatch: convex=" + convexCount + ", or=" + orCount);
+        long fusedOrCount = g.E().hasLabel("event")
+                .or(
+                        __.temporalBefore(refSingle).with(Temporal.ANY),
+                        __.temporalMeets(refSingle).with(Temporal.ANY),
+                        __.temporalOverlaps(refSingle).with(Temporal.ANY)
+                ).count().next();
+        if (convexCount != unfusedOrCount || convexCount != fusedOrCount) {
+            throw new IllegalStateException("Ligozat convex parity mismatch: convex=" + convexCount
+                    + ", unfusedOr=" + unfusedOrCount + ", fusedOr=" + fusedOrCount);
+        }
+
+        // Cross-target ALL contradiction pruning check
+        Lifetime earlyRef = Lifetime.from(BASE_TIME + 1_000_000L, BASE_TIME + 2_000_000L);
+        Lifetime lateRef  = Lifetime.from(BASE_TIME + 10_000_000L, BASE_TIME + 20_000_000L);
+        long unprunedCnt = gUnfused.E().hasLabel("event").temporalAfter(lateRef).temporalBefore(earlyRef).count().next();
+        long prunedCnt   = g.E().hasLabel("event").temporalAfter(lateRef).temporalBefore(earlyRef).count().next();
+        if (unprunedCnt != 0 || prunedCnt != 0) {
+            throw new IllegalStateException("Contradiction pruning parity mismatch!");
         }
 
         int warmupIters  = WARMUP_ITERS;
@@ -204,19 +221,34 @@ public class TTinkerPopCapabilitiesScalingBenchmark implements BenchmarkTask {
             g.E().hasLabel("event").temporalOverlaps(refSingle).with(Temporal.ANY).count().next();
             g.E().hasLabel("event").has(Lifetime.TEMPORAL_INTERVALS, TemporalP.between(Temporal.precedes, Temporal.overlaps, refSingle).any()).count().next();
             g.E().hasLabel("event").has(Lifetime.TEMPORAL_INTERVALS, TemporalP.generalized(refMulti2, rel44)).count().next();
+            gUnfused.E().hasLabel("event").or(__.temporalBefore(refSingle).with(Temporal.ANY), __.temporalMeets(refSingle).with(Temporal.ANY), __.temporalOverlaps(refSingle).with(Temporal.ANY)).count().next();
             g.E().hasLabel("event").or(__.temporalBefore(refSingle).with(Temporal.ANY), __.temporalMeets(refSingle).with(Temporal.ANY), __.temporalOverlaps(refSingle).with(Temporal.ANY)).count().next();
+            gUnfused.E().hasLabel("event").temporalAfter(lateRef).temporalBefore(earlyRef).count().next();
+            g.E().hasLabel("event").temporalAfter(lateRef).temporalBefore(earlyRef).count().next();
         }
 
         double atomicMs = measureMedianMs(() -> g.E().hasLabel("event").temporalOverlaps(refSingle).with(Temporal.ANY).count().next(), measureIters);
         double convexMs = measureMedianMs(() -> g.E().hasLabel("event").has(Lifetime.TEMPORAL_INTERVALS, TemporalP.between(Temporal.precedes, Temporal.overlaps, refSingle).any()).count().next(), measureIters);
         double gen44Ms  = measureMedianMs(() -> g.E().hasLabel("event").has(Lifetime.TEMPORAL_INTERVALS, TemporalP.generalized(refMulti2, rel44)).count().next(), measureIters);
-        double orMs     = measureMedianMs(() -> g.E().hasLabel("event").or(
+        double unfusedOrMs = measureMedianMs(() -> gUnfused.E().hasLabel("event").or(
                 __.temporalBefore(refSingle).with(Temporal.ANY),
                 __.temporalMeets(refSingle).with(Temporal.ANY),
                 __.temporalOverlaps(refSingle).with(Temporal.ANY)
         ).count().next(), measureIters);
+        double fusedOrMs = measureMedianMs(() -> g.E().hasLabel("event").or(
+                __.temporalBefore(refSingle).with(Temporal.ANY),
+                __.temporalMeets(refSingle).with(Temporal.ANY),
+                __.temporalOverlaps(refSingle).with(Temporal.ANY)
+        ).count().next(), measureIters);
+        double unprunedMs = measureMedianMs(() -> gUnfused.E().hasLabel("event").temporalAfter(lateRef).temporalBefore(earlyRef).count().next(), measureIters);
+        double prunedMs   = measureMedianMs(() -> g.E().hasLabel("event").temporalAfter(lateRef).temporalBefore(earlyRef).count().next(), measureIters);
 
-        ligozatRows.add(new LigozatRow(numEdges, atomicMs, convexMs, gen44Ms, orMs));
+        ligozatRows.add(new LigozatRow(numEdges, atomicMs, convexMs, gen44Ms, unfusedOrMs));
+        System.out.printf(Locale.US,
+                "  [4.1 Auto-Opt |E|=%-8d] Unfused.or()=%7.2fms | AutoFused.or()=%7.2fms (%.2fx) | ManualBetween=%7.2fms | UnprunedContra=%7.2fms | NoneStepPruned=%7.4fms (%.0fx)%n",
+                numEdges, unfusedOrMs, fusedOrMs, unfusedOrMs / Math.max(fusedOrMs, 1e-6),
+                convexMs, unprunedMs, prunedMs, unprunedMs / Math.max(prunedMs, 1e-6));
+        double orMs = unfusedOrMs;
 
         // Suite B: Historical Subgraph Views & Temporal Vertex Properties
         Date snapInstant = new Date(refStart + 1_800_000L);

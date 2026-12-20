@@ -16,6 +16,7 @@ import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
 import org.apache.tinkerpop.gremlin.structure.temporal.Lifetime;
+import org.apache.tinkerpop.gremlin.tinkergraph.process.traversal.strategy.optimization.TemporalIndexOptimizationStrategy;
 import org.apache.tinkerpop.gremlin.tinkergraph.structure.TinkerGraph;
 import org.dfpl.chronograph.algorithm.temporal.search.bfs.TemporalBreadthFirstSearch;
 import org.dfpl.chronograph.common.TemporalRelation;
@@ -62,6 +63,7 @@ public class ChronoGraphBenchmark implements BenchmarkTask {
     private GraphTraversalSource gUnindexed;
     private TinkerGraph indexedGraph;
     private GraphTraversalSource gIndexed;
+    private GraphTraversalSource gRuleIndexed;
     private ChronoGraph chronoGraph;
 
     private Vertex tSource;
@@ -118,6 +120,8 @@ public class ChronoGraphBenchmark implements BenchmarkTask {
         indexedGraph = TinkerGraph.open();
         indexedGraph.createIndex(Lifetime.TEMPORAL_INTERVALS, Edge.class);
         gIndexed = indexedGraph.traversal();
+        gRuleIndexed = indexedGraph.traversal()
+                .withStrategies(TemporalIndexOptimizationStrategy.build().costBased(false).create());
 
         chronoGraph = new ChronoGraph();
 
@@ -249,10 +253,14 @@ public class ChronoGraphBenchmark implements BenchmarkTask {
                     ? gIndexed.E().hasLabel("flight").temporalBefore(refEdgeIndexed).with(Temporal.ANY).count().next()
                     : gIndexed.E().hasLabel("flight").temporalOverlaps(refEdgeIndexed).with(Temporal.ANY).count().next();
 
-            if (cLoop != cNat || cNat != cDirect || cDirect != cUnidx || cUnidx != cIdx) {
+            long cRuleIdx = "temporalBefore".equals(op)
+                    ? gRuleIndexed.E().hasLabel("flight").temporalBefore(refEdgeIndexed).with(Temporal.ANY).count().next()
+                    : gRuleIndexed.E().hasLabel("flight").temporalOverlaps(refEdgeIndexed).with(Temporal.ANY).count().next();
+
+            if (cLoop != cNat || cNat != cDirect || cDirect != cUnidx || cUnidx != cIdx || cUnidx != cRuleIdx) {
                 throw new IllegalStateException(String.format(
-                        "Operator parity mismatch at scale %s for %s: CGLoop=%d, CGNat=%d, Direct=%d, Unindexed=%d, Indexed=%d",
-                        label, op, cLoop, cNat, cDirect, cUnidx, cIdx));
+                        "Operator parity mismatch at scale %s for %s: CGLoop=%d, CGNat=%d, Direct=%d, Unindexed=%d, CostIdx=%d, RuleIdx=%d",
+                        label, op, cLoop, cNat, cDirect, cUnidx, cIdx, cRuleIdx));
             }
         }
     }
@@ -268,6 +276,7 @@ public class ChronoGraphBenchmark implements BenchmarkTask {
             countChronoGraphNatRel(TemporalRelation.isBefore);
             countDirectTinkerPop(Temporal.precedes);
             gUnindexed.E().hasLabel("flight").temporalBefore(refEdgeUnindexed).with(Temporal.ANY).count().next();
+            gRuleIndexed.E().hasLabel("flight").temporalBefore(refEdgeIndexed).with(Temporal.ANY).count().next();
             gIndexed.E().hasLabel("flight").temporalBefore(refEdgeIndexed).with(Temporal.ANY).count().next();
         }
         gcStabilize();
@@ -401,9 +410,9 @@ public class ChronoGraphBenchmark implements BenchmarkTask {
 
     private void runOperatorBenchmarks(String label) {
         System.out.println("\n--- Temporal Operator Performance (" + OP_ITERATIONS + " iterations) ---");
-        System.out.printf("%-18s %13s %13s %13s %15s %15s %12s%n",
-                "Operator", "CG Loop", "CG NatRel", "TPop Direct", "TPop Unindexed", "TPop Indexed", "Matches");
-        System.out.println("-".repeat(106));
+        System.out.printf("%-18s %13s %13s %13s %15s %15s %15s %12s%n",
+                "Operator", "CG Loop", "CG NatRel", "TPop Direct", "TPop Unindexed", "TPop Rule-Idx", "TPop Cost-Idx", "Matches");
+        System.out.println("-".repeat(122));
 
         benchmarkSingleOperator("temporalBefore", TemporalRelation.isBefore, Temporal.precedes);
         benchmarkSingleOperator("temporalOverlaps", TemporalRelation.overlapsWith, Temporal.overlaps);
@@ -414,7 +423,8 @@ public class ChronoGraphBenchmark implements BenchmarkTask {
         double[] natSamples    = new double[OP_ITERATIONS];
         double[] directSamples = new double[OP_ITERATIONS];
         double[] unidxSamples  = new double[OP_ITERATIONS];
-        double[] idxSamples    = new double[OP_ITERATIONS];
+        double[] ruleSamples   = new double[OP_ITERATIONS];
+        double[] costSamples   = new double[OP_ITERATIONS];
         long matches = 0L;
 
         gcStabilize();
@@ -441,15 +451,24 @@ public class ChronoGraphBenchmark implements BenchmarkTask {
 
             s = System.nanoTime();
             if ("temporalBefore".equals(opName)) {
+                gRuleIndexed.E().hasLabel("flight").temporalBefore(refEdgeIndexed).with(Temporal.ANY).count().next();
+            } else {
+                gRuleIndexed.E().hasLabel("flight").temporalOverlaps(refEdgeIndexed).with(Temporal.ANY).count().next();
+            }
+            ruleSamples[i] = (System.nanoTime() - s) / 1_000_000.0;
+
+            s = System.nanoTime();
+            if ("temporalBefore".equals(opName)) {
                 gIndexed.E().hasLabel("flight").temporalBefore(refEdgeIndexed).with(Temporal.ANY).count().next();
             } else {
                 gIndexed.E().hasLabel("flight").temporalOverlaps(refEdgeIndexed).with(Temporal.ANY).count().next();
             }
-            idxSamples[i] = (System.nanoTime() - s) / 1_000_000.0;
+            costSamples[i] = (System.nanoTime() - s) / 1_000_000.0;
         }
 
-        System.out.printf("%-18s %10.3f ms %10.3f ms %10.3f ms %12.3f ms %12.3f ms %12d%n",
-                opName, median(loopSamples), median(natSamples), median(directSamples), median(unidxSamples), median(idxSamples), matches);
+        System.out.printf("%-18s %10.3f ms %10.3f ms %10.3f ms %12.3f ms %12.3f ms %12.3f ms %12d%n",
+                opName, median(loopSamples), median(natSamples), median(directSamples), median(unidxSamples),
+                median(ruleSamples), median(costSamples), matches);
     }
 
     private long countChronoGraphNatRel(TemporalRelation rel) {
