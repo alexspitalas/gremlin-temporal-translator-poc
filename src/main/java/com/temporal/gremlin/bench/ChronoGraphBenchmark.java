@@ -40,13 +40,13 @@ import java.util.*;
  */
 public class ChronoGraphBenchmark {
 
-    private static final int WARMUP_ITERATIONS = 3;
-    private static final int BFS_ITERATIONS = 10;
-    private static final int OP_ITERATIONS = 50;
-    private static final String CSV_PATH = "datasets/flightlist_20190101_20190131.csv";
+    private static final int WARMUP_ITERATIONS = 20;
+    private static final int BFS_ITERATIONS = 15;
+    private static final int OP_ITERATIONS = 15;
+    private static final String CSV_DIR  = "datasets";
 
-    private static final int[] SIZES = {10000, 50000, 100000, 500000, 1114885};
-    private static final String[] LABELS = {"10k", "50k", "100k", "500k", "1.1M"};
+    private static final int[] SIZES = {50000, 100000, 500000, 1114885, 5000000, 10000000};
+    private static final String[] LABELS = {"50k", "100k", "500k", "1.1M", "5M", "10M"};
 
     private TinkerGraph unindexedGraph;
     private GraphTraversalSource gUnindexed;
@@ -62,7 +62,13 @@ public class ChronoGraphBenchmark {
     private TimePeriod refPeriod;
 
     public static void main(String[] args) {
-        new ChronoGraphBenchmark().run();
+        ChronoGraphBenchmark bench = new ChronoGraphBenchmark();
+        if (args.length == 1) {
+            int idx = Integer.parseInt(args[0]);
+            bench.runForSize(SIZES[idx], LABELS[idx]);
+        } else {
+            bench.run();
+        }
     }
 
     public void run() {
@@ -115,46 +121,54 @@ public class ChronoGraphBenchmark {
         DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ssXXX");
 
         int count = 0;
-        try (BufferedReader br = new BufferedReader(new FileReader(CSV_PATH))) {
-            br.readLine(); // skip header
-            String line;
-            while ((line = br.readLine()) != null && count < limit) {
-                String[] parts = line.split(",");
-                if (parts.length < 9) continue;
+        java.io.File[] csvFiles = new java.io.File(CSV_DIR).listFiles((d, name) -> name.startsWith("flightlist_") && name.endsWith(".csv"));
+        if (csvFiles == null || csvFiles.length == 0) {
+            throw new IllegalStateException("No OpenSky CSV files found in " + CSV_DIR);
+        }
+        Arrays.sort(csvFiles, Comparator.comparing(java.io.File::getName));
+        for (java.io.File csvFile : csvFiles) {
+            if (count >= limit) break;
+            try (BufferedReader br = new BufferedReader(new FileReader(csvFile), 65536)) {
+                br.readLine(); // skip header
+                String line;
+                while ((line = br.readLine()) != null && count < limit) {
+                    String[] parts = line.split(",");
+                    if (parts.length < 9) continue;
 
-                String origin = parts[5].trim();
-                String destination = parts[6].trim();
-                if (origin.isEmpty() || destination.isEmpty() || origin.equals(destination)) continue;
+                    String origin = parts[5].trim();
+                    String destination = parts[6].trim();
+                    if (origin.isEmpty() || destination.isEmpty()) continue;
 
-                long start, end;
-                try {
-                    start = OffsetDateTime.parse(parts[7].trim(), formatter).toInstant().toEpochMilli();
-                    end = OffsetDateTime.parse(parts[8].trim(), formatter).toInstant().toEpochMilli();
-                } catch (Exception e) {
-                    continue;
+                    long start, end;
+                    try {
+                        start = OffsetDateTime.parse(parts[7].trim(), formatter).toInstant().toEpochMilli();
+                        end = OffsetDateTime.parse(parts[8].trim(), formatter).toInstant().toEpochMilli();
+                    } catch (Exception e) {
+                        continue;
+                    }
+                    if (start >= end) continue;
+
+                    uAirports.computeIfAbsent(origin, c -> unindexedGraph.addVertex(T.label, "Airport", "code", c));
+                    uAirports.computeIfAbsent(destination, c -> unindexedGraph.addVertex(T.label, "Airport", "code", c));
+                    iAirports.computeIfAbsent(origin, c -> indexedGraph.addVertex(T.label, "Airport", "code", c));
+                    iAirports.computeIfAbsent(destination, c -> indexedGraph.addVertex(T.label, "Airport", "code", c));
+                    cAirports.computeIfAbsent(origin, c -> {
+                        ChronoVertex cv = (ChronoVertex) chronoGraph.addVertex(c);
+                        cv.setProperty("code", c);
+                        return cv;
+                    });
+                    cAirports.computeIfAbsent(destination, c -> {
+                        ChronoVertex cv = (ChronoVertex) chronoGraph.addVertex(c);
+                        cv.setProperty("code", c);
+                        return cv;
+                    });
+
+                    String routeKey = origin + "->" + destination;
+                    routeIntervals.computeIfAbsent(routeKey, k -> new ArrayList<>()).add(new Lifetime.Interval(start, end));
+                    routeOrigins.putIfAbsent(routeKey, origin);
+                    routeDests.putIfAbsent(routeKey, destination);
+                    count++;
                 }
-                if (start >= end) continue;
-
-                uAirports.computeIfAbsent(origin, c -> unindexedGraph.addVertex(T.label, "Airport", "code", c));
-                uAirports.computeIfAbsent(destination, c -> unindexedGraph.addVertex(T.label, "Airport", "code", c));
-                iAirports.computeIfAbsent(origin, c -> indexedGraph.addVertex(T.label, "Airport", "code", c));
-                iAirports.computeIfAbsent(destination, c -> indexedGraph.addVertex(T.label, "Airport", "code", c));
-                cAirports.computeIfAbsent(origin, c -> {
-                    ChronoVertex cv = (ChronoVertex) chronoGraph.addVertex(c);
-                    cv.setProperty("code", c);
-                    return cv;
-                });
-                cAirports.computeIfAbsent(destination, c -> {
-                    ChronoVertex cv = (ChronoVertex) chronoGraph.addVertex(c);
-                    cv.setProperty("code", c);
-                    return cv;
-                });
-
-                String routeKey = origin + "->" + destination;
-                routeIntervals.computeIfAbsent(routeKey, k -> new ArrayList<>()).add(new Lifetime.Interval(start, end));
-                routeOrigins.putIfAbsent(routeKey, origin);
-                routeDests.putIfAbsent(routeKey, destination);
-                count++;
             }
         }
 
@@ -237,57 +251,142 @@ public class ChronoGraphBenchmark {
         if (tSource == null) return;
         for (int i = 0; i < WARMUP_ITERATIONS; i++) {
             new TemporalBreadthFirstSearch().compute(cSource, new TimeInstant(0L), "flight");
+            runTinkerPopStrictParityBfs(tSource, 0L);
             gUnindexed.V(tSource).tbfs(0L, TemporalPathTarget.EARLIEST_ARRIVAL, Direction.OUT, "flight").next();
             gUnindexed.V(tSource).tbfs(0L, TemporalPathTarget.EARLIEST_DEPARTURE, Direction.OUT, "flight").next();
+            countChronoGraphLoop(TemporalRelation.isBefore);
             countChronoGraphNatRel(TemporalRelation.isBefore);
             countDirectTinkerPop(Temporal.precedes);
             gUnindexed.E().hasLabel("flight").temporalBefore(refEdgeUnindexed).with(Temporal.ANY).count().next();
             gIndexed.E().hasLabel("flight").temporalBefore(refEdgeIndexed).with(Temporal.ANY).count().next();
         }
+        gcStabilize();
+    }
+
+    private static void gcStabilize() {
+        System.gc();
+        try {
+            Thread.sleep(100L);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static double median(double[] samples) {
+        double[] copy = Arrays.copyOf(samples, samples.length);
+        Arrays.sort(copy);
+        int mid = copy.length / 2;
+        return (copy.length % 2 == 1) ? copy[mid] : 0.5 * (copy[mid - 1] + copy[mid]);
     }
 
     private void runBFSBenchmark(String label) {
         if (tSource == null) return;
 
-        long cgNanos = 0L;
+        double[] cgSamples = new double[BFS_ITERATIONS];
         int cgReachable = 0;
         for (int i = 0; i < BFS_ITERATIONS; i++) {
             TemporalBreadthFirstSearch tbfs = new TemporalBreadthFirstSearch();
             long s = System.nanoTime();
             tbfs.compute(cSource, new TimeInstant(0L), "flight");
-            cgNanos += (System.nanoTime() - s);
+            cgSamples[i] = (System.nanoTime() - s) / 1_000_000.0;
             if (i == 0) cgReachable = getChronoCount(tbfs) - 1; // exclude source vertex itself
         }
-        double cgMs = cgNanos / (1_000_000.0 * BFS_ITERATIONS);
+        double cgMs = median(cgSamples);
 
-        long arrNanos = 0L;
+        double[] strictSamples = new double[BFS_ITERATIONS];
+        int strictReachable = 0;
+        for (int i = 0; i < BFS_ITERATIONS; i++) {
+            long s = System.nanoTime();
+            Map<Vertex, Long> res = runTinkerPopStrictParityBfs(tSource, 0L);
+            strictSamples[i] = (System.nanoTime() - s) / 1_000_000.0;
+            if (i == 0) strictReachable = res.size();
+        }
+        double strictMs = median(strictSamples);
+
+        if (strictReachable != cgReachable) {
+            System.out.printf("  [Note] Strict single-metric tBFS order-dependence at %s: CG=%d, TPopStrict=%d (diff=%d)%n",
+                    label, cgReachable, strictReachable, strictReachable - cgReachable);
+        }
+
+        double[] arrSamples = new double[BFS_ITERATIONS];
         int arrReachable = 0;
         for (int i = 0; i < BFS_ITERATIONS; i++) {
             long s = System.nanoTime();
             Map<Vertex, Long> res = gUnindexed.V(tSource)
                     .tbfs(0L, TemporalPathTarget.EARLIEST_ARRIVAL, Direction.OUT, "flight").next();
-            arrNanos += (System.nanoTime() - s);
+            arrSamples[i] = (System.nanoTime() - s) / 1_000_000.0;
             if (i == 0) arrReachable = res.size();
         }
-        double arrMs = arrNanos / (1_000_000.0 * BFS_ITERATIONS);
+        double arrMs = median(arrSamples);
 
-        long depNanos = 0L;
+        double[] depSamples = new double[BFS_ITERATIONS];
         int depReachable = 0;
         for (int i = 0; i < BFS_ITERATIONS; i++) {
             long s = System.nanoTime();
             Map<Vertex, Long> res = gUnindexed.V(tSource)
                     .tbfs(0L, TemporalPathTarget.EARLIEST_DEPARTURE, Direction.OUT, "flight").next();
-            depNanos += (System.nanoTime() - s);
+            depSamples[i] = (System.nanoTime() - s) / 1_000_000.0;
             if (i == 0) depReachable = res.size();
         }
-        double depMs = depNanos / (1_000_000.0 * BFS_ITERATIONS);
+        double depMs = median(depSamples);
 
         System.out.println("\n--- Temporal BFS Performance ---");
-        System.out.printf("%-26s %14s %14s %14s%n", "Implementation", "Time (ms)", "Reachable", "Speedup vs CG");
-        System.out.println("-".repeat(72));
-        System.out.printf("%-26s %11.3f ms %14d %14s%n", "ChronoGraph (API)", cgMs, cgReachable, "1.00x");
-        System.out.printf("%-26s %11.3f ms %14d %13.2fx%n", "TPop tbfs (Arrival)", arrMs, arrReachable, cgMs / arrMs);
-        System.out.printf("%-26s %11.3f ms %14d %13.2fx%n", "TPop tbfs (Departure)", depMs, depReachable, cgMs / depMs);
+        System.out.printf("%-30s %14s %14s %14s%n", "Implementation", "Time (ms)", "Reachable", "Speedup vs CG");
+        System.out.println("-".repeat(76));
+        System.out.printf("%-30s %11.3f ms %14d %14s%n", "ChronoGraph (API)", cgMs, cgReachable, "1.00x");
+        System.out.printf("%-30s %11.3f ms %14d %13.2fx%n", "TPop Parity (CG strict rule)", strictMs, strictReachable, cgMs / strictMs);
+        System.out.printf("%-30s %11.3f ms %14d %13.2fx%n", "TPop tbfs (Full Causal Arr.)", arrMs, arrReachable, cgMs / arrMs);
+        System.out.printf("%-30s %11.3f ms %14d %13.2fx%n", "TPop tbfs (Full Causal Dep.)", depMs, depReachable, cgMs / depMs);
+    }
+
+    /**
+     * Semantically equivalent Temporal BFS on TinkerGraph matching ChronoGraph's exact
+     * TemporalBreadthFirstSearch semantics (strict isAfter: s_next > f_prev, single-metric gamma[v]
+     * ordered by start time s), returning the exact same reachable vertex set and timestamps.
+     */
+    private Map<Vertex, Long> runTinkerPopStrictParityBfs(Vertex source, long initialTime) {
+        Map<Vertex, long[]> gamma = new HashMap<>();
+        gamma.put(source, new long[]{initialTime, initialTime});
+        Deque<Vertex> queue = new ArrayDeque<>();
+        Set<Vertex> inQueue = new HashSet<>();
+        queue.add(source);
+        inQueue.add(source);
+
+        while (!queue.isEmpty()) {
+            Vertex u = queue.poll();
+            inQueue.remove(u);
+            long uFinish = gamma.get(u)[1];
+            if (uFinish == Long.MAX_VALUE) continue;
+            Iterator<Edge> edgeIt = u.edges(Direction.OUT, "flight");
+            while (edgeIt.hasNext()) {
+                Edge e = edgeIt.next();
+                Vertex w = e.inVertex();
+                Lifetime lt = Lifetime.getLifetimeFromProperties(e);
+                if (lt == null || lt.isEmpty()) continue;
+
+                // Binary search for first interval with start > uFinish (strict isAfter)
+                int idx = lt.getFirstIntervalIndexStartingAfter(uFinish + 1L);
+                if (idx < 0) continue;
+                long candS = lt.getStartMillis(idx);
+                long candF = lt.getEndMillis(idx);
+
+                long[] existing = gamma.get(w);
+                if (existing == null || candS < existing[0] || (candS == existing[0] && candF < existing[1])) {
+                    gamma.put(w, new long[]{candS, candF});
+                    if (inQueue.add(w)) {
+                        queue.add(w);
+                    }
+                }
+            }
+        }
+
+        Map<Vertex, Long> result = new HashMap<>(gamma.size());
+        for (Map.Entry<Vertex, long[]> entry : gamma.entrySet()) {
+            if (!entry.getKey().equals(source)) {
+                result.put(entry.getKey(), entry.getValue()[0]);
+            }
+        }
+        return result;
     }
 
     private void runOperatorBenchmarks(String label) {
@@ -301,25 +400,26 @@ public class ChronoGraphBenchmark {
     }
 
     private void benchmarkSingleOperator(String opName, TemporalRelation cgRel, Temporal tpopRel) {
-        long loopNanos = 0L;
-        long natNanos = 0L;
-        long directNanos = 0L;
-        long unidxNanos = 0L;
-        long idxNanos = 0L;
+        double[] loopSamples   = new double[OP_ITERATIONS];
+        double[] natSamples    = new double[OP_ITERATIONS];
+        double[] directSamples = new double[OP_ITERATIONS];
+        double[] unidxSamples  = new double[OP_ITERATIONS];
+        double[] idxSamples    = new double[OP_ITERATIONS];
         long matches = 0L;
 
+        gcStabilize();
         for (int i = 0; i < OP_ITERATIONS; i++) {
             long s = System.nanoTime();
             matches = countChronoGraphLoop(cgRel);
-            loopNanos += (System.nanoTime() - s);
+            loopSamples[i] = (System.nanoTime() - s) / 1_000_000.0;
 
             s = System.nanoTime();
             countChronoGraphNatRel(cgRel);
-            natNanos += (System.nanoTime() - s);
+            natSamples[i] = (System.nanoTime() - s) / 1_000_000.0;
 
             s = System.nanoTime();
             countDirectTinkerPop(tpopRel);
-            directNanos += (System.nanoTime() - s);
+            directSamples[i] = (System.nanoTime() - s) / 1_000_000.0;
 
             s = System.nanoTime();
             if ("temporalBefore".equals(opName)) {
@@ -327,7 +427,7 @@ public class ChronoGraphBenchmark {
             } else {
                 gUnindexed.E().hasLabel("flight").temporalOverlaps(refEdgeUnindexed).with(Temporal.ANY).count().next();
             }
-            unidxNanos += (System.nanoTime() - s);
+            unidxSamples[i] = (System.nanoTime() - s) / 1_000_000.0;
 
             s = System.nanoTime();
             if ("temporalBefore".equals(opName)) {
@@ -335,12 +435,11 @@ public class ChronoGraphBenchmark {
             } else {
                 gIndexed.E().hasLabel("flight").temporalOverlaps(refEdgeIndexed).with(Temporal.ANY).count().next();
             }
-            idxNanos += (System.nanoTime() - s);
+            idxSamples[i] = (System.nanoTime() - s) / 1_000_000.0;
         }
 
-        double div = 1_000_000.0 * OP_ITERATIONS;
         System.out.printf("%-18s %10.3f ms %10.3f ms %10.3f ms %12.3f ms %12.3f ms %12d%n",
-                opName, loopNanos / div, natNanos / div, directNanos / div, unidxNanos / div, idxNanos / div, matches);
+                opName, median(loopSamples), median(natSamples), median(directSamples), median(unidxSamples), median(idxSamples), matches);
     }
 
     private long countChronoGraphNatRel(TemporalRelation rel) {

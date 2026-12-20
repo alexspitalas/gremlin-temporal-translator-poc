@@ -27,8 +27,8 @@ import java.util.function.LongSupplier;
 public class TTinkerPopCapabilitiesScalingBenchmark {
 
     private static final int[] GRAPH_SIZES = {10_000, 50_000, 100_000, 500_000, 1_000_000};
-    private static final int WARMUP_ITERS  = 4;
-    private static final int MEASURE_ITERS = 8;
+    private static final int WARMUP_ITERS  = 20;
+    private static final int MEASURE_ITERS = 15;
 
     private static final long BASE_TIME = 1_700_000_000_000L;
     private static final long TIME_SPAN = 86_400_000L * 30; // 30 days in ms
@@ -89,13 +89,19 @@ public class TTinkerPopCapabilitiesScalingBenchmark {
     }
 
     public static void main(String[] args) {
-        System.out.println("================================================================================================================");
-        System.out.println("  T-TINKERPOP CAPABILITIES SCALING BENCHMARK (LIGOAT CALCULUS, HISTORICAL VIEWS, TEMPORAL PATH TARGETS)");
-        System.out.println("================================================================================================================");
-
         List<LigozatRow> ligozatRows = new ArrayList<>();
         List<ViewRow> viewRows       = new ArrayList<>();
         List<PathRow> pathRows       = new ArrayList<>();
+
+        if (args.length == 1) {
+            int numEdges = Integer.parseInt(args[0]);
+            runForSize(numEdges, ligozatRows, viewRows, pathRows);
+            return;
+        }
+
+        System.out.println("================================================================================================================");
+        System.out.println("  T-TINKERPOP CAPABILITIES SCALING BENCHMARK (LIGOAT CALCULUS, HISTORICAL VIEWS, TEMPORAL PATH TARGETS)");
+        System.out.println("================================================================================================================");
 
         for (int numEdges : GRAPH_SIZES) {
             runForSize(numEdges, ligozatRows, viewRows, pathRows);
@@ -176,22 +182,29 @@ public class TTinkerPopCapabilitiesScalingBenchmark {
             throw new IllegalStateException("Ligozat convex parity mismatch: convex=" + convexCount + ", or=" + orCount);
         }
 
+        int warmupIters  = WARMUP_ITERS;
+        int measureIters = MEASURE_ITERS;
+        int tbfsIters    = MEASURE_ITERS;
+
+        // Promote graph to old-gen once before warmups
+        gcStabilize();
+
         // Warmup Suite A
-        for (int i = 0; i < WARMUP_ITERS; i++) {
+        for (int i = 0; i < warmupIters; i++) {
             g.E().hasLabel("event").temporalOverlaps(refSingle).with(Temporal.ANY).count().next();
             g.E().hasLabel("event").has(Lifetime.TEMPORAL_INTERVALS, TemporalP.between(Temporal.precedes, Temporal.overlaps, refSingle).any()).count().next();
             g.E().hasLabel("event").has(Lifetime.TEMPORAL_INTERVALS, TemporalP.generalized(refMulti2, rel44)).count().next();
             g.E().hasLabel("event").or(__.temporalBefore(refSingle).with(Temporal.ANY), __.temporalMeets(refSingle).with(Temporal.ANY), __.temporalOverlaps(refSingle).with(Temporal.ANY)).count().next();
         }
 
-        double atomicMs = measureMs(() -> g.E().hasLabel("event").temporalOverlaps(refSingle).with(Temporal.ANY).count().next());
-        double convexMs = measureMs(() -> g.E().hasLabel("event").has(Lifetime.TEMPORAL_INTERVALS, TemporalP.between(Temporal.precedes, Temporal.overlaps, refSingle).any()).count().next());
-        double gen44Ms  = measureMs(() -> g.E().hasLabel("event").has(Lifetime.TEMPORAL_INTERVALS, TemporalP.generalized(refMulti2, rel44)).count().next());
-        double orMs     = measureMs(() -> g.E().hasLabel("event").or(
+        double atomicMs = measureMedianMs(() -> g.E().hasLabel("event").temporalOverlaps(refSingle).with(Temporal.ANY).count().next(), measureIters);
+        double convexMs = measureMedianMs(() -> g.E().hasLabel("event").has(Lifetime.TEMPORAL_INTERVALS, TemporalP.between(Temporal.precedes, Temporal.overlaps, refSingle).any()).count().next(), measureIters);
+        double gen44Ms  = measureMedianMs(() -> g.E().hasLabel("event").has(Lifetime.TEMPORAL_INTERVALS, TemporalP.generalized(refMulti2, rel44)).count().next(), measureIters);
+        double orMs     = measureMedianMs(() -> g.E().hasLabel("event").or(
                 __.temporalBefore(refSingle).with(Temporal.ANY),
                 __.temporalMeets(refSingle).with(Temporal.ANY),
                 __.temporalOverlaps(refSingle).with(Temporal.ANY)
-        ).count().next());
+        ).count().next(), measureIters);
 
         ligozatRows.add(new LigozatRow(numEdges, atomicMs, convexMs, gen44Ms, orMs));
 
@@ -211,17 +224,17 @@ public class TTinkerPopCapabilitiesScalingBenchmark {
             throw new IllegalStateException("Window view parity mismatch: window=" + winHopCount + ", manual=" + manualHopCount);
         }
 
-        for (int i = 0; i < WARMUP_ITERS; i++) {
+        for (int i = 0; i < warmupIters; i++) {
             g.V().atTime(snapInstant).out("event").count().next();
             g.V().window(winStart, winEnd).out("event").count().next();
             g.V().temporalIntersects(winLt).outE("event").temporalIntersects(winLt).inV().temporalIntersects(winLt).count().next();
             g.V().window(winStart, winEnd).values("status").count().next();
         }
 
-        double atTimeHopMs  = measureMs(() -> g.V().atTime(snapInstant).out("event").count().next());
-        double windowHopMs  = measureMs(() -> g.V().window(winStart, winEnd).out("event").count().next());
-        double manualHopMs  = measureMs(() -> g.V().temporalIntersects(winLt).outE("event").temporalIntersects(winLt).inV().temporalIntersects(winLt).count().next());
-        double tempPropMs   = measureMs(() -> g.V().window(winStart, winEnd).values("status").count().next());
+        double atTimeHopMs  = measureMedianMs(() -> g.V().atTime(snapInstant).out("event").count().next(), measureIters);
+        double windowHopMs  = measureMedianMs(() -> g.V().window(winStart, winEnd).out("event").count().next(), measureIters);
+        double manualHopMs  = measureMedianMs(() -> g.V().temporalIntersects(winLt).outE("event").temporalIntersects(winLt).inV().temporalIntersects(winLt).count().next(), measureIters);
+        double tempPropMs   = measureMedianMs(() -> g.V().window(winStart, winEnd).values("status").count().next(), measureIters);
 
         viewRows.add(new ViewRow(numEdges, atTimeHopMs, windowHopMs, manualHopMs, tempPropMs));
 
@@ -231,7 +244,7 @@ public class TTinkerPopCapabilitiesScalingBenchmark {
         for (int i = 0; i < seqSeeds.length; i++) seqSeeds[i] = vertices[i].id();
 
         long deadline = BASE_TIME + TIME_SPAN;
-        for (int i = 0; i < WARMUP_ITERS; i++) {
+        for (int i = 0; i < warmupIters; i++) {
             g.V(src).tbfs(TemporalPathTarget.EARLIEST_ARRIVAL, BASE_TIME).next();
             g.V(src).tbfs(TemporalPathTarget.EARLIEST_DEPARTURE, BASE_TIME).next();
             g.V(src).tbfs(TemporalPathTarget.LATEST_DEPARTURE, deadline).next();
@@ -239,11 +252,11 @@ public class TTinkerPopCapabilitiesScalingBenchmark {
             g.V(seqSeeds).sequentialPath(0L, 86_400_000L, "event").sequentialPath(0L, 86_400_000L, "event").count().next();
         }
 
-        double eaMs = measureMs(() -> g.V(src).tbfs(TemporalPathTarget.EARLIEST_ARRIVAL, BASE_TIME).next().size());
-        double edMs = measureMs(() -> g.V(src).tbfs(TemporalPathTarget.EARLIEST_DEPARTURE, BASE_TIME).next().size());
-        double ldMs = measureMs(() -> g.V(src).tbfs(TemporalPathTarget.LATEST_DEPARTURE, deadline).next().size());
-        double laMs = measureMs(() -> g.V(src).tbfs(TemporalPathTarget.LATEST_ARRIVAL, deadline).next().size());
-        double spMs = measureMs(() -> g.V(seqSeeds).sequentialPath(0L, 86_400_000L, "event").sequentialPath(0L, 86_400_000L, "event").count().next());
+        double eaMs = measureMedianMs(() -> g.V(src).tbfs(TemporalPathTarget.EARLIEST_ARRIVAL, BASE_TIME).next().size(), tbfsIters);
+        double edMs = measureMedianMs(() -> g.V(src).tbfs(TemporalPathTarget.EARLIEST_DEPARTURE, BASE_TIME).next().size(), tbfsIters);
+        double ldMs = measureMedianMs(() -> g.V(src).tbfs(TemporalPathTarget.LATEST_DEPARTURE, deadline).next().size(), tbfsIters);
+        double laMs = measureMedianMs(() -> g.V(src).tbfs(TemporalPathTarget.LATEST_ARRIVAL, deadline).next().size(), tbfsIters);
+        double spMs = measureMedianMs(() -> g.V(seqSeeds).sequentialPath(0L, 86_400_000L, "event").sequentialPath(0L, 86_400_000L, "event").count().next(), measureIters);
 
         pathRows.add(new PathRow(numEdges, eaMs, edMs, ldMs, laMs, spMs));
 
@@ -254,15 +267,26 @@ public class TTinkerPopCapabilitiesScalingBenchmark {
                 eaMs, edMs, ldMs, laMs, spMs);
     }
 
-    private static double measureMs(LongSupplier op) {
-        long totalNanos = 0L;
-        for (int i = 0; i < MEASURE_ITERS; i++) {
+    private static void gcStabilize() {
+        System.gc();
+        try {
+            Thread.sleep(100L);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static double measureMedianMs(LongSupplier op, int iters) {
+        double[] samples = new double[iters];
+        for (int i = 0; i < iters; i++) {
             long t0 = System.nanoTime();
             long res = op.getAsLong();
             if (res < 0) throw new IllegalStateException();
-            totalNanos += (System.nanoTime() - t0);
+            samples[i] = (System.nanoTime() - t0) / 1_000_000.0;
         }
-        return (totalNanos / (double) MEASURE_ITERS) / 1_000_000.0;
+        Arrays.sort(samples);
+        int mid = samples.length / 2;
+        return (samples.length % 2 == 1) ? samples[mid] : 0.5 * (samples[mid - 1] + samples[mid]);
     }
 
     private static void printLaTeXTables(List<LigozatRow> ligozatRows, List<ViewRow> viewRows, List<PathRow> pathRows) {

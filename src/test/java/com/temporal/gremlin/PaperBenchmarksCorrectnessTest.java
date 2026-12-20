@@ -39,13 +39,13 @@ import static org.junit.Assert.*;
 
 /**
  * End-to-end correctness validation test suite for every benchmark table and column
- * reported in the T-TinkerPop VLDB-style journal paper:
+ * reported in the T-TinkerPop paper (Tables VI--XI):
  *
- *  - Table V   (ChronoGraphBenchmark: temporalBefore 5 columns & tBFS 2 columns)
- *  - Table VI  (IndexSelectivityTradeoffBenchmark: 8 selectivity tiers x 5 columns)
+ *  - Table VI  (ChronoGraphBenchmark: temporalBefore 5 columns & tBFS 2 columns)
+ *  - Table VII (IndexSelectivityTradeoffBenchmark: 8 selectivity tiers x 5 columns)
  *  - Table VIII(RepresentationAblationBenchmark: 3 operators x 4 representations)
  *  - Table IX  (MultiIntervalStressBenchmark: k in {1, 2, 5, 10} x 6 columns)
- *  - Table X   (TemporalPageRankBenchmark: TPop TPR vs CG Extract+TPR vs Static PR)
+ *  - Table X   (TemporalPageRankBenchmark: TPop TPR vs Static PR + CG Extract+TPR parity oracle)
  *  - Table XI  (TTinkerPopCapabilitiesScalingBenchmark: Ligozat, Historical Views, Path Targets)
  */
 public class PaperBenchmarksCorrectnessTest {
@@ -55,11 +55,11 @@ public class PaperBenchmarksCorrectnessTest {
     private static final DateTimeFormatter ISO_FMT = DateTimeFormatter.ISO_INSTANT;
 
     // =========================================================================
-    // 1. TABLE V: ChronoGraphBenchmark (temporalBefore 5 columns & tBFS 2 columns)
+    // 1. TABLE VI: ChronoGraphBenchmark (temporalBefore 5 columns & tBFS 2 columns)
     // =========================================================================
 
     @Test
-    public void testTableV_ChronoGraphBenchmarkAllColumnsParity() throws Exception {
+    public void testTableVI_ChronoGraphBenchmarkAllColumnsParity() throws Exception {
         File csv = new File(CSV_PATH);
         assertTrue("OpenSky dataset must exist at " + CSV_PATH, csv.exists());
 
@@ -191,10 +191,10 @@ public class PaperBenchmarksCorrectnessTest {
                 .temporalBefore(refLt).with(Temporal.ANY).count().next();
 
         assertTrue("temporalBefore match count should be positive", tpopDirectCount > 0);
-        assertEquals("Table V: CG Loop vs CG NatRel must match", cgLoopCount, cgNatRelCount);
-        assertEquals("Table V: CG NatRel vs TPop Direct must match", cgNatRelCount, tpopDirectCount);
-        assertEquals("Table V: TPop Direct vs TPop Unindexed must match", tpopDirectCount, tpopUnindexedCount);
-        assertEquals("Table V: TPop Direct vs TPop Indexed must match", tpopDirectCount, tpopIndexedCount);
+        assertEquals("Table VI: CG Loop vs CG NatRel must match", cgLoopCount, cgNatRelCount);
+        assertEquals("Table VI: CG NatRel vs TPop Direct must match", cgNatRelCount, tpopDirectCount);
+        assertEquals("Table VI: TPop Direct vs TPop Unindexed must match", tpopDirectCount, tpopUnindexedCount);
+        assertEquals("Table VI: TPop Direct vs TPop Indexed must match", tpopDirectCount, tpopIndexedCount);
 
         // --- B. Validate Macro-benchmark (Temporal BFS) ---
         String hubCode = outDeg.entrySet().stream()
@@ -327,11 +327,11 @@ public class PaperBenchmarksCorrectnessTest {
     }
 
     // =========================================================================
-    // 2. TABLE VI: IndexSelectivityTradeoffBenchmark (8 selectivities x 5 columns)
+    // 2. TABLE VII: IndexSelectivityTradeoffBenchmark (8 selectivities x 5 columns)
     // =========================================================================
 
     @Test
-    public void testTableVI_IndexSelectivityTradeoffAllColumnsParity() {
+    public void testTableVII_IndexSelectivityTradeoffAllColumnsParity() {
         int numEdges = 5_000;
         int intervalsPerEdge = 3;
         long timelineStart = 1_546_300_800_000L;
@@ -378,6 +378,7 @@ public class PaperBenchmarksCorrectnessTest {
         GraphTraversalSource gI = indexedGraph.traversal();
         TimePeriod allTime = new TimePeriod(Long.MIN_VALUE, Long.MAX_VALUE);
 
+        long prevCount = -1L;
         for (double sel : selectivities) {
             long querySpan = Math.max(edgeDuration * 2, (long) (sel * timelineSpan));
             long queryStart = timelineStart + (timelineSpan - querySpan) / 2;
@@ -387,10 +388,10 @@ public class PaperBenchmarksCorrectnessTest {
             TimePeriod refPeriod = new TimePeriod(queryStart, queryEnd);
 
             // Column 1: TPop Indexed
-            long indexedCount = gI.E().hasLabel("event").temporalOverlaps(refLt).with(Temporal.ANY).count().next();
+            long indexedCount = gI.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next();
 
             // Column 2: TPop Unindexed
-            long unindexedCount = gU.E().hasLabel("event").temporalOverlaps(refLt).with(Temporal.ANY).count().next();
+            long unindexedCount = gU.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next();
 
             // Column 3: TPop Direct
             long directCount = 0;
@@ -398,7 +399,7 @@ public class PaperBenchmarksCorrectnessTest {
             while (it.hasNext()) {
                 Edge e = it.next();
                 Lifetime lt = Lifetime.getLifetimeFromProperties(e);
-                if (lt != null && Temporal.overlaps.test(lt, refLt, Temporal.Quantifier.ANY)) {
+                if (lt != null && Temporal.during.test(lt, refLt, Temporal.Quantifier.ANY)) {
                     directCount++;
                 }
             }
@@ -407,7 +408,7 @@ public class PaperBenchmarksCorrectnessTest {
             long cgNatCount = 0;
             for (com.tinkerpop.blueprints.Edge e : chronoGraph.getEdges()) {
                 ChronoEdge ce = (ChronoEdge) e;
-                NavigableSet<?> evs = ce.getEvents(refPeriod, TemporalRelation.overlapsWith);
+                NavigableSet<?> evs = ce.getEvents(refPeriod, TemporalRelation.during);
                 if (evs != null && !evs.isEmpty()) cgNatCount++;
             }
 
@@ -418,7 +419,7 @@ public class PaperBenchmarksCorrectnessTest {
                 boolean matched = false;
                 for (com.tinkerpop.blueprints.Event ev : ce.getEvents(allTime, TemporalRelation.during)) {
                     TimePeriod tp = (TimePeriod) ev.getTime();
-                    if (tp.checkTemporalRelation(refPeriod, TemporalRelation.overlapsWith)) {
+                    if (tp.checkTemporalRelation(refPeriod, TemporalRelation.during)) {
                         matched = true;
                         break;
                     }
@@ -426,11 +427,15 @@ public class PaperBenchmarksCorrectnessTest {
                 if (matched) cgLoopCount++;
             }
 
-            assertEquals("Table VI (sel=" + sel + "): Indexed vs Unindexed", unindexedCount, indexedCount);
-            assertEquals("Table VI (sel=" + sel + "): Direct vs Unindexed", directCount, unindexedCount);
-            assertEquals("Table VI (sel=" + sel + "): CG NatRel vs Direct", cgNatCount, directCount);
-            assertEquals("Table VI (sel=" + sel + "): CG Loop vs Direct", cgLoopCount, directCount);
+            assertEquals("Table VII (sel=" + sel + "): Indexed vs Unindexed", unindexedCount, indexedCount);
+            assertEquals("Table VII (sel=" + sel + "): Direct vs Unindexed", directCount, unindexedCount);
+            assertEquals("Table VII (sel=" + sel + "): CG NatRel vs Direct", cgNatCount, directCount);
+            assertEquals("Table VII (sel=" + sel + "): CG Loop vs Direct", cgLoopCount, directCount);
+            assertTrue("Table VII (sel=" + sel + "): Match count must be monotonically non-decreasing",
+                    unindexedCount >= prevCount);
+            prevCount = unindexedCount;
         }
+        assertTrue("Table VII: Broadest selectivity window must produce positive matches", prevCount > 0);
 
         unindexedGraph.close();
         indexedGraph.close();

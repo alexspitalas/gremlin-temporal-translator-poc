@@ -19,6 +19,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
@@ -36,9 +37,8 @@ import java.util.function.LongSupplier;
  */
 public class RepresentationAblationBenchmark {
 
-    private static final int WARMUP_ITERS = 2;
-    private static final int DEFAULT_BENCHMARK_ITERS = 10;
-    private static final int LARGE_BENCHMARK_ITERS = 5;
+    private static final int WARMUP_ITERS = 20;
+    private static final int BENCHMARK_ITERS = 15;
 
     private static final int[] SIZES = {50000, 100000, 500000, 1000000};
 
@@ -66,7 +66,52 @@ public class RepresentationAblationBenchmark {
     private ChronoGraph chronoGraph;
 
     public static void main(String[] args) {
-        new RepresentationAblationBenchmark().run();
+        RepresentationAblationBenchmark bench = new RepresentationAblationBenchmark();
+        if (args.length == 1) {
+            bench.runSingleSize(Integer.parseInt(args[0]));
+        } else {
+            bench.run();
+        }
+    }
+
+    public void runSingleSize(int size) {
+        try {
+            initializeGraphs(size);
+            verifyParity(size);
+            gcStabilize();
+            warmup(WARMUP_ITERS);
+
+            int iters = BENCHMARK_ITERS;
+
+            double strBefore = measureMs(() -> runDynamicStringFilter("before"), iters);
+            double cgBefore  = measureMs(() -> runChronoGraphFilter(TemporalRelation.isBefore), iters);
+            double normBefore = measureMs(() ->
+                    gNorm.E().hasLabel("event").temporalBefore(normRefEdge).with(Temporal.ANY).count().next(), iters);
+            double directBefore = measureMs(() -> runDirectNormalizedFilter(Temporal.precedes), iters);
+            double spBefore = strBefore / Math.max(normBefore, 0.0001);
+            System.out.printf("RESULT|%d|temporalBefore|%.3f|%.3f|%.3f|%.3f|%.2f%n",
+                    size, strBefore, cgBefore, normBefore, directBefore, spBefore);
+
+            double strOverlaps = measureMs(() -> runDynamicStringFilter("overlaps"), iters);
+            double cgOverlaps  = measureMs(() -> runChronoGraphFilter(TemporalRelation.overlapsWith), iters);
+            double normOverlaps = measureMs(() ->
+                    gNorm.E().hasLabel("event").temporalOverlaps(normRefEdge).with(Temporal.ANY).count().next(), iters);
+            double directOverlaps = measureMs(() -> runDirectNormalizedFilter(Temporal.overlaps), iters);
+            double spOverlaps = strOverlaps / Math.max(normOverlaps, 0.0001);
+            System.out.printf("RESULT|%d|temporalOverlaps|%.3f|%.3f|%.3f|%.3f|%.2f%n",
+                    size, strOverlaps, cgOverlaps, normOverlaps, directOverlaps, spOverlaps);
+
+            double strDuring = measureMs(() -> runDynamicStringFilter("during"), iters);
+            double cgDuring  = measureMs(() -> runChronoGraphFilter(TemporalRelation.during), iters);
+            double normDuring = measureMs(() ->
+                    gNorm.E().hasLabel("event").temporalDuring(normRefEdge).with(Temporal.ANY).count().next(), iters);
+            double directDuring = measureMs(() -> runDirectNormalizedFilter(Temporal.during), iters);
+            double spDuring = strDuring / Math.max(normDuring, 0.0001);
+            System.out.printf("RESULT|%d|during|%.3f|%.3f|%.3f|%.3f|%.2f%n",
+                    size, strDuring, cgDuring, normDuring, directDuring, spDuring);
+        } finally {
+            cleanup();
+        }
     }
 
     public void run() {
@@ -86,9 +131,10 @@ public class RepresentationAblationBenchmark {
             try {
                 initializeGraphs(size);
                 verifyParity(size);
-                warmup();
+                gcStabilize();
+                warmup(WARMUP_ITERS);
 
-                int iters = size >= 500000 ? LARGE_BENCHMARK_ITERS : DEFAULT_BENCHMARK_ITERS;
+                int iters = BENCHMARK_ITERS;
 
                 // 1. temporalBefore
                 double strBefore = measureMs(() -> runDynamicStringFilter("before"), iters);
@@ -306,23 +352,44 @@ public class RepresentationAblationBenchmark {
         return count;
     }
 
-    private void warmup() {
-        for (int i = 0; i < WARMUP_ITERS; i++) {
+    private void warmup(int warmupIters) {
+        for (int i = 0; i < warmupIters; i++) {
             sink = runDynamicStringFilter("before");
             sink = runChronoGraphFilter(TemporalRelation.isBefore);
             sink = gNorm.E().hasLabel("event").temporalBefore(normRefEdge).with(Temporal.ANY).count().next();
             sink = runDirectNormalizedFilter(Temporal.precedes);
+
+            sink = runDynamicStringFilter("overlaps");
+            sink = runChronoGraphFilter(TemporalRelation.overlapsWith);
+            sink = gNorm.E().hasLabel("event").temporalOverlaps(normRefEdge).with(Temporal.ANY).count().next();
+            sink = runDirectNormalizedFilter(Temporal.overlaps);
+
+            sink = runDynamicStringFilter("during");
+            sink = runChronoGraphFilter(TemporalRelation.during);
+            sink = gNorm.E().hasLabel("event").temporalDuring(normRefEdge).with(Temporal.ANY).count().next();
+            sink = runDirectNormalizedFilter(Temporal.during);
+        }
+    }
+
+    private static void gcStabilize() {
+        System.gc();
+        try {
+            Thread.sleep(100L);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
         }
     }
 
     private double measureMs(LongSupplier op, int iters) {
-        long totalNanos = 0L;
+        double[] samples = new double[iters];
         for (int i = 0; i < iters; i++) {
             long start = System.nanoTime();
             sink = op.getAsLong();
-            totalNanos += (System.nanoTime() - start);
+            samples[i] = (System.nanoTime() - start) / 1_000_000.0;
         }
-        return totalNanos / (iters * 1_000_000.0);
+        Arrays.sort(samples);
+        int mid = samples.length / 2;
+        return (samples.length % 2 == 1) ? samples[mid] : 0.5 * (samples[mid - 1] + samples[mid]);
     }
 
     private void cleanup() {

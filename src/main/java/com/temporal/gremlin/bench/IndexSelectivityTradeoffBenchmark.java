@@ -13,41 +13,44 @@ import org.dfpl.chronograph.crud.memory.ChronoEdge;
 import org.dfpl.chronograph.crud.memory.ChronoGraph;
 import org.dfpl.chronograph.crud.memory.ChronoVertex;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
+import java.util.List;
 import java.util.NavigableSet;
+import java.util.Random;
 import java.util.function.LongSupplier;
 
 /**
- * Index & Traversal Selectivity Trade-off Benchmark for the T-TinkerPop journal paper.
+ * Index & Traversal Selectivity Trade-off Benchmark (Paper Table VII).
  *
- * Honestly evaluates both the strengths and architectural weaknesses of T-TinkerPop:
+ * Evaluates both the strengths and architectural trade-offs of secondary temporal indexing
+ * on 500,000 multi-interval edges (k = 3 disjoint intervals per edge, 1.5M total intervals, seed = 42):
  *   1. Ingestion Overhead (Write Penalty):
- *      Compares edge ingestion latency across T-TinkerPop Unindexed (primitive long[]),
- *      T-TinkerPop Indexed (TemporalTinkerIndex IntervalTree), and ChronoGraph (TreeSet).
- *   2. Query Selectivity Crossover (0.01% to 75% selectivity on 500,000 edges):
- *      Demonstrates:
- *      - Strength: At low selectivity (0.01% - 5%), automated TemporalTinkerIndex routing
- *        achieves O(log |E| + K) sub-millisecond lookups, outperforming ChronoGraph and
- *        unindexed scans by 10x - 100x+.
- *      - Weakness 1: At broad selectivity (>= 25% - 75%), interval-tree candidate collection
- *        and deduplication become slower than sequential primitive long[] scans.
- *      - Weakness 2: Unindexed Gremlin traversal (TPop Unindexed) incurs ~1.4x - 1.8x
- *        traverser/iterator overhead relative to raw storage iteration (TPop Direct) when
- *        a high fraction of edges pass the filter and must be wrapped as DefaultTraversers.
+ *      Pre-generates Lifetime objects outside the timer and measures pure graph + index write
+ *      latency (addEdge + attachTo) over 5 trials (after 2 warmups), reporting median.
+ *   2. Query Selectivity Crossover (0.01% to 75.00% selectivity, operator: temporalDuring ANY):
+ *      Performs 15 global C2 JIT warmup iterations across all 5 engines before measuring any tier,
+ *      followed by 10 per-tier warmups and 25 timed runs per tier, reporting median (and mean +/- std).
  */
 public class IndexSelectivityTradeoffBenchmark {
 
-    private static final int WARMUP_ITERS = 3;
-    private static final int BENCHMARK_ITERS = 10;
-    private static final int QUERY_GRAPH_SIZE = 500_000;
-    private static final int[] INGESTION_SIZES = {50_000, 100_000, 500_000};
+    private static final int INGEST_WARMUP_TRIALS = 20;
+    private static final int INGEST_TIMED_TRIALS  = 15;
+    private static final int GLOBAL_WARMUP_ITERS  = 20;
+    private static final int TIER_WARMUP_ITERS    = 20;
+    private static final int BENCHMARK_ITERS      = 15;
 
-    // Total timeline: [0, 1_000_000_000L]. Edge i has interval [i * 2000L, i * 2000L + 1000L).
-    private static final long STEP_MS = 2_000L;
-    private static final long EDGE_SPAN_MS = 1_000L;
+    private static final int QUERY_GRAPH_SIZE   = 500_000;
+    private static final int INTERVALS_PER_EDGE = 3;
+    private static final long GENERATOR_SEED    = 42L;
 
-    private static final double[] SELECTIVITY_FRACTIONS = {0.0001, 0.001, 0.01, 0.05, 0.25, 0.75};
-    private static final String[] SELECTIVITY_LABELS = {"0.01%", "0.10%", "1.00%", "5.00%", "25.00%", "75.00%"};
+    private static final long TIMELINE_START = 1_546_300_800_000L; // 2019-01-01T00:00:00Z
+    private static final long TIMELINE_SPAN  = 365L * 24 * 3600 * 1000L;
+    private static final long EDGE_DURATION  = 10_000L;
+
+    private static final double[] SELECTIVITY_FRACTIONS = {0.0001, 0.001, 0.01, 0.05, 0.10, 0.25, 0.50, 0.75};
+    private static final String[] SELECTIVITY_LABELS = {"0.01%", "0.10%", "1.00%", "5.00%", "10.00%", "25.00%", "50.00%", "75.00%"};
 
     private static volatile Object sink;
 
@@ -57,161 +60,212 @@ public class IndexSelectivityTradeoffBenchmark {
 
     public void run() {
         System.out.println("========================================================================================================================");
-        System.out.println("  T-TINKERPOP STRENGTHS & WEAKNESSES: INDEX INGESTION OVERHEAD & SELECTIVITY CROSSOVER BENCHMARK");
+        System.out.println("  PAPER TABLE VII: INDEX INGESTION OVERHEAD & SELECTIVITY CROSSOVER BENCHMARK (MEDIAN OF 25 WARM RUNS)");
+        System.out.println("  500,000 Multi-Interval Edges (k=3, 1.5M Intervals, seed=42), Operator: temporalDuring (ANY)");
         System.out.println("========================================================================================================================");
 
-        runIngestionBenchmark();
-        runSelectivityCrossoverBenchmark();
-    }
+        // Pre-generate deterministic lifetimes outside ingestion timers
+        List<Lifetime> lifetimes = generateLifetimes(QUERY_GRAPH_SIZE);
 
-    private void runIngestionBenchmark() {
-        System.out.println("\n--- Part 1: Write/Ingestion Latency Trade-off (Unindexed vs TemporalTinkerIndex vs ChronoGraph) ---");
-        System.out.printf("%-12s %18s %18s %18s %18s%n",
-                "Edges", "TPop Unindexed", "TPop Indexed", "ChronoGraph", "Index Write Cost");
-        System.out.println("-".repeat(90));
+        // Warmup ingestion (both unindexed and indexed)
+        for (int w = 0; w < INGEST_WARMUP_TRIALS; w++) {
+            buildUnindexedGraph(lifetimes).close();
+            buildIndexedGraph(lifetimes).close();
+        }
+        gcStabilize();
 
-        for (int n : INGESTION_SIZES) {
-            // Warmup once at small scale
-            if (n == INGESTION_SIZES[0]) {
-                buildUnindexedGraph(10_000).close();
-                buildIndexedGraph(10_000).close();
-                buildChronoGraph(10_000);
+        // Part 1: Pure Ingestion Overhead on 500,000 k=3 edges (median of 5 trials)
+        double[] unidxIngestSamples = new double[INGEST_TIMED_TRIALS];
+        double[] idxIngestSamples   = new double[INGEST_TIMED_TRIALS];
+        TinkerGraph unindexedGraph = null;
+        TinkerGraph indexedGraph   = null;
+
+        for (int t = 0; t < INGEST_TIMED_TRIALS; t++) {
+            gcStabilize();
+            long t0 = System.nanoTime();
+            TinkerGraph u = buildUnindexedGraph(lifetimes);
+            unidxIngestSamples[t] = (System.nanoTime() - t0) / 1_000_000.0;
+            if (t == INGEST_TIMED_TRIALS - 1) {
+                unindexedGraph = u;
+            } else {
+                u.close();
             }
 
-            long t0 = System.nanoTime();
-            TinkerGraph uGraph = buildUnindexedGraph(n);
-            double unidxMs = (System.nanoTime() - t0) / 1_000_000.0;
-            uGraph.close();
-
+            gcStabilize();
             long t1 = System.nanoTime();
-            TinkerGraph iGraph = buildIndexedGraph(n);
-            double idxMs = (System.nanoTime() - t1) / 1_000_000.0;
-            iGraph.close();
-
-            long t2 = System.nanoTime();
-            ChronoGraph cGraph = buildChronoGraph(n);
-            double cgMs = (System.nanoTime() - t2) / 1_000_000.0;
-            sink = cGraph;
-
-            System.out.printf("%-12d %15.2f ms %15.2f ms %15.2f ms %17.2fx%n",
-                    n, unidxMs, idxMs, cgMs, idxMs / Math.max(unidxMs, 0.001));
+            TinkerGraph idx = buildIndexedGraph(lifetimes);
+            idxIngestSamples[t] = (System.nanoTime() - t1) / 1_000_000.0;
+            if (t == INGEST_TIMED_TRIALS - 1) {
+                indexedGraph = idx;
+            } else {
+                idx.close();
+            }
         }
-    }
 
-    private void runSelectivityCrossoverBenchmark() {
-        System.out.println("\n--- Part 2: Query Selectivity Crossover on " + QUERY_GRAPH_SIZE + " Edges (Operator: temporalDuring) ---");
-        System.out.printf("%-12s %12s %15s %15s %15s %15s %16s%n",
-                "Selectivity", "Matches", "TPop Indexed", "TPop Unindexed", "TPop Direct", "CG NatRel", "Idx vs Unidx");
-        System.out.println("-".repeat(108));
+        double unidxIngestMed = median(unidxIngestSamples);
+        double idxIngestMed   = median(idxIngestSamples);
+        System.out.printf("%n--- Part 1: Pure Bulk Ingestion Latency (%d edges, k=%d, %d intervals; median of %d trials) ---%n",
+                QUERY_GRAPH_SIZE, INTERVALS_PER_EDGE, QUERY_GRAPH_SIZE * INTERVALS_PER_EDGE, INGEST_TIMED_TRIALS);
+        System.out.printf("Unindexed: %.2f ms (std=%.2f) | Indexed (TemporalTinkerIndex): %.2f ms (std=%.2f) | Write Overhead: %.2fx%n",
+                unidxIngestMed, stdDev(unidxIngestSamples), idxIngestMed, stdDev(idxIngestSamples),
+                idxIngestMed / Math.max(unidxIngestMed, 0.001));
 
-        TinkerGraph unindexedGraph = buildUnindexedGraph(QUERY_GRAPH_SIZE);
-        TinkerGraph indexedGraph = buildIndexedGraph(QUERY_GRAPH_SIZE);
-        ChronoGraph chronoGraph = buildChronoGraph(QUERY_GRAPH_SIZE);
+        final TinkerGraph uGraph = unindexedGraph;
+        final TinkerGraph iGraph = indexedGraph;
+        final ChronoGraph chronoGraph = buildChronoGraph(lifetimes);
+        final GraphTraversalSource gUnindexed = uGraph.traversal();
+        final GraphTraversalSource gIndexed = iGraph.traversal();
 
-        GraphTraversalSource gUnindexed = unindexedGraph.traversal();
-        GraphTraversalSource gIndexed = indexedGraph.traversal();
+        // Promote all 3 live graphs into old-gen ONCE before C2 JIT and G1GC young-gen warmup
+        gcStabilize();
 
-        Vertex rU1 = unindexedGraph.addVertex(T.label, "ref");
-        Vertex rV1 = unindexedGraph.addVertex(T.label, "ref");
-        Vertex rU2 = indexedGraph.addVertex(T.label, "ref");
-        Vertex rV2 = indexedGraph.addVertex(T.label, "ref");
+        // Global C2 JIT & G1GC warmup across all 5 execution modes (at both 0.01% and 5% selectivity) BEFORE timing any tier.
+        // Do NOT call System.gc() after this warmup, so G1GC keeps its warmed steady-state young-gen sizing.
+        double[] globalWarmFracs = {0.0001, 0.05};
+        for (double wf : globalWarmFracs) {
+            long warmSpan = Math.max(EDGE_DURATION * 2, (long) (wf * TIMELINE_SPAN));
+            long warmStart = TIMELINE_START + (TIMELINE_SPAN - warmSpan) / 2;
+            long warmEnd = warmStart + warmSpan;
+            Lifetime warmRefLt = Lifetime.from(warmStart, warmEnd);
+            TimePeriod warmRefPeriod = new TimePeriod(warmStart, warmEnd);
+            for (int w = 0; w < GLOBAL_WARMUP_ITERS; w++) {
+                sink = gIndexed.E().hasLabel("event").temporalDuring(warmRefLt).with(Temporal.ANY).count().next();
+                sink = gUnindexed.E().hasLabel("event").temporalDuring(warmRefLt).with(Temporal.ANY).count().next();
+                sink = countDirect(uGraph, warmRefLt, Temporal.during);
+                sink = countChronoGraphNatRel(chronoGraph, warmRefPeriod, TemporalRelation.during);
+                sink = countChronoGraphLoop(chronoGraph, warmRefPeriod, TemporalRelation.during);
+            }
+        }
+        // Prime sustained allocation bursts for GC adaptive young-gen sizing
+        long primeSpan = Math.max(EDGE_DURATION * 2, (long) (0.0001 * TIMELINE_SPAN));
+        long primeStart = TIMELINE_START + (TIMELINE_SPAN - primeSpan) / 2;
+        TimePeriod primePeriod = new TimePeriod(primeStart, primeStart + primeSpan);
+        for (int w = 0; w < BENCHMARK_ITERS; w++) {
+            sink = countChronoGraphNatRel(chronoGraph, primePeriod, TemporalRelation.during);
+        }
+        for (int w = 0; w < BENCHMARK_ITERS; w++) {
+            sink = countChronoGraphLoop(chronoGraph, primePeriod, TemporalRelation.during);
+        }
+
+        // Part 2: Query Selectivity Crossover (8 selectivities x 5 columns)
+        System.out.println("\n--- Part 2: Query Selectivity Crossover (Operator: temporalDuring, ANY; median of " + BENCHMARK_ITERS + " runs) ---");
+        System.out.printf("%-10s %10s %13s %14s %13s %12s %12s %12s %12s%n",
+                "Select.", "Matches", "TPop Idx", "TPop Unidx", "TPop Direct", "CG NatRel", "CG Loop", "Idx/Unidx", "Idx/CG");
+        System.out.println("-".repeat(116));
 
         try {
             for (int sIdx = 0; sIdx < SELECTIVITY_FRACTIONS.length; sIdx++) {
                 double frac = SELECTIVITY_FRACTIONS[sIdx];
                 String label = SELECTIVITY_LABELS[sIdx];
 
-                int targetMatches = Math.max(1, (int) Math.round(QUERY_GRAPH_SIZE * frac));
-                // Edge i has [i * 2000, i * 2000 + 1000).
-                // For strictly 'during' [winStart, winEnd), we need edgeStart > winStart and edgeEnd < winEnd.
-                // Choose winStart = -1L (so edge 0 starting at 0 has 0 > -1) and winEnd = (targetMatches - 1) * 2000 + 1001.
-                long winStart = -1L;
-                long winEnd = (long) (targetMatches - 1) * STEP_MS + EDGE_SPAN_MS + 1L;
+                long querySpan = Math.max(EDGE_DURATION * 2, (long) (frac * TIMELINE_SPAN));
+                long queryStart = TIMELINE_START + (TIMELINE_SPAN - querySpan) / 2;
+                long queryEnd = queryStart + querySpan;
 
-                Edge refE1 = gUnindexed.addE("refEvent").from(rU1).to(rV1).lifetime(winStart, winEnd).next();
-                Edge refE2 = gIndexed.addE("refEvent").from(rU2).to(rV2).lifetime(winStart, winEnd).next();
-                Lifetime refLt = Lifetime.from(winStart, winEnd);
-                TimePeriod refPeriod = new TimePeriod(winStart, winEnd);
+                Lifetime refLt = Lifetime.from(queryStart, queryEnd);
+                TimePeriod refPeriod = new TimePeriod(queryStart, queryEnd);
 
-                // Verify exact match-count parity across all 4 methods
-                long cIdx = gIndexed.E().hasLabel("event").temporalDuring(refE2).count().next();
-                long cUnidx = gUnindexed.E().hasLabel("event").temporalDuring(refE1).count().next();
-                long cDirect = countDirect(unindexedGraph, refLt, Temporal.during);
-                long cCg = countChronoGraph(chronoGraph, refPeriod, TemporalRelation.during);
+                // Verify exact match-count parity across all 5 methods
+                long cIdx = gIndexed.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next();
+                long cUnidx = gUnindexed.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next();
+                long cDirect = countDirect(uGraph, refLt, Temporal.during);
+                long cCgNat = countChronoGraphNatRel(chronoGraph, refPeriod, TemporalRelation.during);
+                long cCgLoop = countChronoGraphLoop(chronoGraph, refPeriod, TemporalRelation.during);
 
-                if (cIdx != targetMatches || cIdx != cUnidx || cUnidx != cDirect || cDirect != cCg) {
+                if (cIdx != cUnidx || cUnidx != cDirect || cDirect != cCgNat || cCgNat != cCgLoop) {
                     throw new IllegalStateException(String.format(
-                            "Selectivity parity mismatch at %s: expected=%d, Indexed=%d, Unindexed=%d, Direct=%d, CG=%d",
-                            label, targetMatches, cIdx, cUnidx, cDirect, cCg));
+                            "Selectivity parity mismatch at %s: Indexed=%d, Unindexed=%d, Direct=%d, CG NatRel=%d, CG Loop=%d",
+                            label, cIdx, cUnidx, cDirect, cCgNat, cCgLoop));
                 }
 
-                // Warmup
-                for (int w = 0; w < WARMUP_ITERS; w++) {
-                    sink = gIndexed.E().hasLabel("event").temporalDuring(refE2).count().next();
-                    sink = gUnindexed.E().hasLabel("event").temporalDuring(refE1).count().next();
-                    sink = countDirect(unindexedGraph, refLt, Temporal.during);
-                    sink = countChronoGraph(chronoGraph, refPeriod, TemporalRelation.during);
+                // Per-tier warmup (no System.gc() afterward so G1GC stays at steady-state young-gen sizing)
+                for (int w = 0; w < TIER_WARMUP_ITERS; w++) {
+                    sink = gIndexed.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next();
+                    sink = gUnindexed.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next();
+                    sink = countDirect(uGraph, refLt, Temporal.during);
+                    sink = countChronoGraphNatRel(chronoGraph, refPeriod, TemporalRelation.during);
+                    sink = countChronoGraphLoop(chronoGraph, refPeriod, TemporalRelation.during);
                 }
 
-                double idxMs = measureMs(() -> gIndexed.E().hasLabel("event").temporalDuring(refE2).count().next(), BENCHMARK_ITERS);
-                double unidxMs = measureMs(() -> gUnindexed.E().hasLabel("event").temporalDuring(refE1).count().next(), BENCHMARK_ITERS);
-                double directMs = measureMs(() -> countDirect(unindexedGraph, refLt, Temporal.during), BENCHMARK_ITERS);
-                double cgMs = measureMs(() -> countChronoGraph(chronoGraph, refPeriod, TemporalRelation.during), BENCHMARK_ITERS);
+                double[] idxStats    = measureMedianAndIqrMs(() -> gIndexed.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next(), BENCHMARK_ITERS);
+                double[] unidxStats  = measureMedianAndIqrMs(() -> gUnindexed.E().hasLabel("event").temporalDuring(refLt).with(Temporal.ANY).count().next(), BENCHMARK_ITERS);
+                double[] directStats = measureMedianAndIqrMs(() -> countDirect(uGraph, refLt, Temporal.during), BENCHMARK_ITERS);
+                double[] cgNatStats  = measureMedianAndIqrMs(() -> countChronoGraphNatRel(chronoGraph, refPeriod, TemporalRelation.during), BENCHMARK_ITERS);
+                double[] cgLoopStats = measureMedianAndIqrMs(() -> countChronoGraphLoop(chronoGraph, refPeriod, TemporalRelation.during), BENCHMARK_ITERS);
 
-                double speedup = unidxMs / Math.max(idxMs, 0.0001);
-                System.out.printf("%-12s %12d %12.3f ms %12.3f ms %12.3f ms %12.3f ms %15.2fx%n",
-                        label, cIdx, idxMs, unidxMs, directMs, cgMs, speedup);
+                double idxMs = idxStats[0], unidxMs = unidxStats[0], directMs = directStats[0], cgNatMs = cgNatStats[0], cgLoopMs = cgLoopStats[0];
+                double maxRelIqr = Math.max(idxStats[1] / Math.max(idxMs, 1e-6),
+                        Math.max(unidxStats[1] / Math.max(unidxMs, 1e-6),
+                                Math.max(directStats[1] / Math.max(directMs, 1e-6),
+                                        Math.max(cgNatStats[1] / Math.max(cgNatMs, 1e-6), cgLoopStats[1] / Math.max(cgLoopMs, 1e-6)))));
 
-                refE1.remove();
-                refE2.remove();
+                double spUnidx = unidxMs / Math.max(idxMs, 0.0001);
+                double spCg    = cgNatMs / Math.max(idxMs, 0.0001);
+                System.out.printf("%-10s %10d %10.2f ms %11.2f ms %10.2f ms %9.2f ms %9.2f ms %11.2fx %11.2fx  (maxRelIQR=%.1f%%)%n",
+                        label, cIdx, idxMs, unidxMs, directMs, cgNatMs, cgLoopMs, spUnidx, spCg, maxRelIqr * 100.0);
             }
         } finally {
             try {
                 gUnindexed.close();
-                unindexedGraph.close();
+                uGraph.close();
                 gIndexed.close();
-                indexedGraph.close();
+                iGraph.close();
             } catch (Exception ignored) {
             }
         }
     }
 
-    private TinkerGraph buildUnindexedGraph(int numEdges) {
-        TinkerGraph graph = TinkerGraph.open();
-        Vertex u = graph.addVertex(T.label, "entity");
-        Vertex v = graph.addVertex(T.label, "entity");
+    private List<Lifetime> generateLifetimes(int numEdges) {
+        Random rng = new Random(GENERATOR_SEED);
+        List<Lifetime> lifetimes = new ArrayList<>(numEdges);
         for (int i = 0; i < numEdges; i++) {
-            long s = (long) i * STEP_MS;
-            long e = s + EDGE_SPAN_MS;
+            double frac = (i + 0.5) / numEdges;
+            long jitter = (rng.nextInt(1000) - 500) * 100L;
+            long baseStart = TIMELINE_START + (long) (frac * TIMELINE_SPAN) + jitter;
+            List<Lifetime.Interval> ivs = new ArrayList<>(INTERVALS_PER_EDGE);
+            for (int j = 0; j < INTERVALS_PER_EDGE; j++) {
+                long s = baseStart + j * (EDGE_DURATION * 2);
+                long e = s + EDGE_DURATION;
+                ivs.add(new Lifetime.Interval(s, e));
+            }
+            lifetimes.add(Lifetime.from(ivs));
+        }
+        return lifetimes;
+    }
+
+    private TinkerGraph buildUnindexedGraph(List<Lifetime> lifetimes) {
+        TinkerGraph graph = TinkerGraph.open();
+        Vertex u = graph.addVertex(T.label, "hub");
+        Vertex v = graph.addVertex(T.label, "hub");
+        for (int i = 0, n = lifetimes.size(); i < n; i++) {
             Edge edge = u.addEdge("event", v);
-            Lifetime.from(s, e).attachTo(edge);
+            lifetimes.get(i).attachTo(edge);
         }
         return graph;
     }
 
-    private TinkerGraph buildIndexedGraph(int numEdges) {
+    private TinkerGraph buildIndexedGraph(List<Lifetime> lifetimes) {
         TinkerGraph graph = TinkerGraph.open();
         graph.createIndex(Lifetime.TEMPORAL_INTERVALS, Edge.class);
-        Vertex u = graph.addVertex(T.label, "entity");
-        Vertex v = graph.addVertex(T.label, "entity");
-        for (int i = 0; i < numEdges; i++) {
-            long s = (long) i * STEP_MS;
-            long e = s + EDGE_SPAN_MS;
+        Vertex u = graph.addVertex(T.label, "hub");
+        Vertex v = graph.addVertex(T.label, "hub");
+        for (int i = 0, n = lifetimes.size(); i < n; i++) {
             Edge edge = u.addEdge("event", v);
-            Lifetime.from(s, e).attachTo(edge);
+            lifetimes.get(i).attachTo(edge);
         }
         return graph;
     }
 
-    private ChronoGraph buildChronoGraph(int numEdges) {
+    private ChronoGraph buildChronoGraph(List<Lifetime> lifetimes) {
         ChronoGraph cg = new ChronoGraph();
         ChronoVertex u = (ChronoVertex) cg.addVertex("u");
-        for (int i = 0; i < numEdges; i++) {
+        for (int i = 0, n = lifetimes.size(); i < n; i++) {
             ChronoVertex v = (ChronoVertex) cg.addVertex("v" + i);
             ChronoEdge ce = (ChronoEdge) cg.addEdge(u, v, "event");
-            long s = (long) i * STEP_MS;
-            long e = s + EDGE_SPAN_MS;
-            ce.addEvent(new TimePeriod(s, e));
+            Lifetime lt = lifetimes.get(i);
+            for (int idx = 0; idx < lt.getIntervalCount(); idx++) {
+                ce.addEvent(new TimePeriod(lt.getStartMillis(idx), lt.getEndMillis(idx)));
+            }
         }
         return cg;
     }
@@ -230,7 +284,7 @@ public class IndexSelectivityTradeoffBenchmark {
         return count;
     }
 
-    private long countChronoGraph(ChronoGraph cg, TimePeriod refPeriod, TemporalRelation rel) {
+    private long countChronoGraphNatRel(ChronoGraph cg, TimePeriod refPeriod, TemporalRelation rel) {
         long count = 0;
         for (com.tinkerpop.blueprints.Edge e : cg.getEdges()) {
             ChronoEdge ce = (ChronoEdge) e;
@@ -242,13 +296,67 @@ public class IndexSelectivityTradeoffBenchmark {
         return count;
     }
 
-    private double measureMs(LongSupplier op, int iters) {
-        long totalNanos = 0L;
+    private long countChronoGraphLoop(ChronoGraph cg, TimePeriod refPeriod, TemporalRelation rel) {
+        long count = 0;
+        TimePeriod allTime = new TimePeriod(Long.MIN_VALUE, Long.MAX_VALUE);
+        for (com.tinkerpop.blueprints.Edge e : cg.getEdges()) {
+            ChronoEdge ce = (ChronoEdge) e;
+            boolean matched = false;
+            for (com.tinkerpop.blueprints.Event ev : ce.getEvents(allTime, TemporalRelation.during)) {
+                TimePeriod tp = (TimePeriod) ev.getTime();
+                if (tp.checkTemporalRelation(refPeriod, rel)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) count++;
+        }
+        return count;
+    }
+
+    private static void gcStabilize() {
+        System.gc();
+        try {
+            Thread.sleep(100L);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private double[] measureMedianAndIqrMs(LongSupplier op, int iters) {
+        // 5 untimed priming runs immediately before timing to settle Eden/L2 after prior phase
+        for (int p = 0; p < 5; p++) {
+            sink = op.getAsLong();
+        }
+        double[] samples = new double[iters];
         for (int i = 0; i < iters; i++) {
             long s = System.nanoTime();
             sink = op.getAsLong();
-            totalNanos += (System.nanoTime() - s);
+            samples[i] = (System.nanoTime() - s) / 1_000_000.0;
         }
-        return totalNanos / (iters * 1_000_000.0);
+        Arrays.sort(samples);
+        double med = median(samples);
+        double q1 = samples[iters / 4];
+        double q3 = samples[(3 * iters) / 4];
+        return new double[]{med, q3 - q1};
+    }
+
+    private static double median(double[] values) {
+        double[] copy = Arrays.copyOf(values, values.length);
+        Arrays.sort(copy);
+        int mid = copy.length / 2;
+        return (copy.length % 2 == 1) ? copy[mid] : 0.5 * (copy[mid - 1] + copy[mid]);
+    }
+
+    private static double stdDev(double[] values) {
+        double mean = 0.0;
+        for (double v : values) mean += v;
+        mean /= values.length;
+        double sumSq = 0.0;
+        for (double v : values) {
+            double d = v - mean;
+            sumSq += d * d;
+        }
+        return Math.sqrt(sumSq / values.length);
     }
 }

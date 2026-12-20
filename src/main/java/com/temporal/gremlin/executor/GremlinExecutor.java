@@ -126,6 +126,38 @@ public class GremlinExecutor {
     }
 
     /**
+     * Execute bytecode without materializing results into a list, returning the exact
+     * number of emitted elements for parity verification during benchmarking.
+     */
+    public long executeIterateCount(String bytecode) {
+        try {
+            Bindings bindings = engine.createBindings();
+            bindings.put("g", g);
+            bindings.put("Scope", org.apache.tinkerpop.gremlin.process.traversal.Scope.class);
+
+            Object result = engine.eval(bytecode, bindings);
+            long count = 0;
+
+            if (result instanceof Iterator) {
+                Iterator<?> it = (Iterator<?>) result;
+                while (it.hasNext()) {
+                    it.next();
+                    count++;
+                }
+            } else if (result instanceof Iterable) {
+                for (Object item : (Iterable<?>) result) {
+                    count++;
+                }
+            } else if (result != null) {
+                count = 1;
+            }
+            return count;
+        } catch (ScriptException e) {
+            throw new RuntimeException("Execution error: " + e.getMessage(), e);
+        }
+    }
+
+    /**
      * Execute bytecode with detailed metrics and error tracking.
      *
      * @param bytecode The Gremlin bytecode string to execute

@@ -37,9 +37,8 @@ import java.util.function.LongSupplier;
  */
 public class TemporalPageRankBenchmark {
 
-    private static final int WARMUP_ITERS = 2;
-    private static final int DEFAULT_BENCHMARK_ITERS = 5;
-    private static final int LARGE_BENCHMARK_ITERS = 3;
+    private static final int WARMUP_ITERS = 20;
+    private static final int BENCHMARK_ITERS = 15;
     private static final int STATIC_PR_ITERATIONS = 20;
 
     private static final int[] FLIGHT_SIZES = {50000, 100000, 250000, 500000, 1000000};
@@ -56,7 +55,62 @@ public class TemporalPageRankBenchmark {
     private Map<String, Edge> routeEdgeMap = new HashMap<>();
 
     public static void main(String[] args) {
-        new TemporalPageRankBenchmark().run();
+        TemporalPageRankBenchmark bench = new TemporalPageRankBenchmark();
+        if (args.length == 1) {
+            if ("uncompressed".equalsIgnoreCase(args[0])) {
+                bench.runUncompressedStaticPageRankBenchmark(1_000_000);
+            } else {
+                bench.runSingleSize(Integer.parseInt(args[0]));
+            }
+        } else {
+            bench.run();
+        }
+    }
+
+    public void runSingleSize(int limit) {
+        try {
+            loadDataset(limit);
+            int vertexCount = g.V().count().next().intValue();
+            int edgeCount   = g.E().count().next().intValue();
+
+            gcStabilize();
+            warmup(WARMUP_ITERS);
+
+            int iters = BENCHMARK_ITERS;
+
+            double tpopMs = measureMs(() -> {
+                g.V().temporalPageRank()
+                        .with(TemporalPageRank.alpha, 0.85d)
+                        .with(TemporalPageRank.beta, 0.5d)
+                        .with(TemporalPageRank.normalize, true)
+                        .iterate();
+                return edgeCount;
+            }, iters);
+
+            double cgMs = measureMs(this::runChronoGraphTemporalPageRank, iters);
+
+            double staticMs = measureMs(() -> {
+                try {
+                    ComputerResult cr = graph.compute()
+                            .program(PageRankVertexProgram.build()
+                                    .iterations(STATIC_PR_ITERATIONS)
+                                    .create(graph))
+                            .submit()
+                            .get();
+                    return cr.graph().traversal().V().count().next();
+                } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                }
+            }, iters);
+
+            double speedup = staticMs / Math.max(tpopMs, 0.0001);
+            System.out.printf("RESULT|%d|%d|%d|%.2f|%.2f|%.2f|%.2f%n",
+                    limit, edgeCount, vertexCount, tpopMs, cgMs, staticMs, speedup);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        } finally {
+            cleanup();
+        }
     }
 
     public void run() {
@@ -83,9 +137,10 @@ public class TemporalPageRankBenchmark {
                 int vertexCount = g.V().count().next().intValue();
                 int edgeCount   = g.E().count().next().intValue();
 
-                warmup();
+                gcStabilize();
+                warmup(WARMUP_ITERS);
 
-                int iters = limit >= 500000 ? LARGE_BENCHMARK_ITERS : DEFAULT_BENCHMARK_ITERS;
+                int iters = BENCHMARK_ITERS;
 
                 // 1. T-TinkerPop Native Temporal PageRank
                 double tpopMs = measureMs(() -> {
@@ -130,6 +185,64 @@ public class TemporalPageRankBenchmark {
         }
 
         printLatexTable(results);
+        runUncompressedStaticPageRankBenchmark(1_000_000);
+    }
+
+    private void runUncompressedStaticPageRankBenchmark(int limit) {
+        System.out.println("\n--- Uncompressed Multigraph Static PageRank Baseline (" + limit + " individual flight edges, 20 iterations) ---");
+        TinkerGraph multiGraph = TinkerGraph.open();
+        Map<String, Vertex> airportMap = new HashMap<>();
+        int count = 0;
+        try (BufferedReader br = new BufferedReader(new FileReader(CSV_PATH))) {
+            br.readLine();
+            String line;
+            while ((line = br.readLine()) != null && count < limit) {
+                String[] parts = line.split(",");
+                if (parts.length < 9) continue;
+                String origin = parts[5].trim();
+                String dest   = parts[6].trim();
+                if (origin.isEmpty() || dest.isEmpty()) continue;
+                String firstSeenStr = parts[7].trim();
+                String lastSeenStr  = parts[8].trim();
+                if (firstSeenStr.isEmpty() || lastSeenStr.isEmpty()) continue;
+                long s, e;
+                try {
+                    s = OffsetDateTime.parse(firstSeenStr, CSV_FMT).toInstant().toEpochMilli();
+                    e = OffsetDateTime.parse(lastSeenStr,  CSV_FMT).toInstant().toEpochMilli();
+                } catch (Exception ex) {
+                    continue;
+                }
+                if (s >= e) continue;
+                Vertex u = airportMap.computeIfAbsent(origin, code -> multiGraph.addVertex(T.label, "Airport", "code", code));
+                Vertex v = airportMap.computeIfAbsent(dest, code -> multiGraph.addVertex(T.label, "Airport", "code", code));
+                u.addEdge("flight", v);
+                count++;
+            }
+            // Warmup 20 times
+            for (int w = 0; w < WARMUP_ITERS; w++) {
+                multiGraph.compute()
+                        .program(PageRankVertexProgram.build().iterations(STATIC_PR_ITERATIONS).create(multiGraph))
+                        .submit().get();
+            }
+            double multiStaticMs = measureMs(() -> {
+                try {
+                    ComputerResult cr = multiGraph.compute()
+                            .program(PageRankVertexProgram.build().iterations(STATIC_PR_ITERATIONS).create(multiGraph))
+                            .submit().get();
+                    return cr.graph().traversal().V().count().next();
+                } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                }
+            }, BENCHMARK_ITERS);
+            System.out.printf("Uncompressed Multigraph (%d flights, %d airports): Static PR (20 iters) = %.2f ms%n",
+                    count, airportMap.size(), multiStaticMs);
+        } catch (Exception ex) {
+            System.err.println("Uncompressed Static PR error: " + ex.getMessage());
+            ex.printStackTrace();
+        } finally {
+            try { multiGraph.close(); } catch (Exception ignored) {}
+            gcStabilize();
+        }
     }
 
     private void loadDataset(int limit) throws Exception {
@@ -241,23 +354,45 @@ public class TemporalPageRankBenchmark {
         return rank.size();
     }
 
-    private void warmup() {
-        for (int i = 0; i < WARMUP_ITERS; i++) {
+    private void warmup(int warmupIters) {
+        for (int i = 0; i < warmupIters; i++) {
             g.V().temporalPageRank()
                     .with(TemporalPageRank.alpha, 0.85d)
                     .with(TemporalPageRank.beta, 0.5d)
                     .iterate();
+            runChronoGraphTemporalPageRank();
+            try {
+                graph.compute()
+                        .program(PageRankVertexProgram.build()
+                                .iterations(STATIC_PR_ITERATIONS)
+                                .create(graph))
+                        .submit()
+                        .get();
+            } catch (Exception ex) {
+                throw new RuntimeException(ex);
+            }
+        }
+    }
+
+    private static void gcStabilize() {
+        System.gc();
+        try {
+            Thread.sleep(100L);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
         }
     }
 
     private double measureMs(LongSupplier op, int iters) {
-        long totalNanos = 0L;
+        double[] samples = new double[iters];
         for (int i = 0; i < iters; i++) {
             long start = System.nanoTime();
             sink = op.getAsLong();
-            totalNanos += (System.nanoTime() - start);
+            samples[i] = (System.nanoTime() - start) / 1_000_000.0;
         }
-        return totalNanos / (iters * 1_000_000.0);
+        Arrays.sort(samples);
+        int mid = samples.length / 2;
+        return (samples.length % 2 == 1) ? samples[mid] : 0.5 * (samples[mid - 1] + samples[mid]);
     }
 
     private void cleanup() {
@@ -269,6 +404,7 @@ public class TemporalPageRankBenchmark {
         if (routeEdgeMap != null) {
             routeEdgeMap.clear();
         }
+        gcStabilize();
     }
 
     private void printLatexTable(List<PageRankResult> results) {

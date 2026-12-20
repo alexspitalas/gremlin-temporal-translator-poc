@@ -121,18 +121,12 @@ public class GremlinTransformer {
                                 steps.add(new GremlinStep(
                                                 "where('v1', P.lt('v2')).by('endTime').by('startTime')",
                                                 "temporalBefore: v1 ends before v2 starts"));
-                                steps.add(new GremlinStep(
-                                                "order(Scope.global).by('endTime')",
-                                                "Order by end time"));
                                 break;
 
                         case temporalAfter:
                                 steps.add(new GremlinStep(
                                                 "where('v1', P.gt('v2')).by('startTime').by('endTime')",
                                                 "temporalAfter: v1 starts after v2 ends"));
-                                steps.add(new GremlinStep(
-                                                "order(Scope.global).by('startTime')",
-                                                "Order by start time"));
                                 break;
 
                         case temporalOverlaps:
@@ -178,9 +172,6 @@ public class GremlinTransformer {
                                 steps.add(new GremlinStep(
                                                 "where('v1', P.eq('v2')).by('endTime').by('startTime')",
                                                 "temporalMeets: v1 immediately before v2"));
-                                steps.add(new GremlinStep(
-                                                "order(Scope.global).by('endTime')",
-                                                "Order by end time"));
                                 break;
 
                         case temporalStartedBy:

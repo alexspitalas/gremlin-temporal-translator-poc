@@ -15,6 +15,7 @@ import org.dfpl.chronograph.crud.memory.ChronoGraph;
 import org.dfpl.chronograph.crud.memory.ChronoVertex;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
@@ -36,9 +37,8 @@ import java.util.function.LongSupplier;
  */
 public class MultiIntervalStressBenchmark {
 
-    private static final int WARMUP_ITERS = 3;
-    private static final int DEFAULT_BENCHMARK_ITERS = 10;
-    private static final int LARGE_BENCHMARK_ITERS = 5;
+    private static final int WARMUP_ITERS = 20;
+    private static final int BENCHMARK_ITERS = 15;
 
     private static final int[] EDGE_COUNTS = {50000, 100000, 500000, 1000000};
     private static final int[] K_VALUES = {1, 2, 5, 10};
@@ -59,7 +59,53 @@ public class MultiIntervalStressBenchmark {
     private List<TimePeriod> refPeriods;
 
     public static void main(String[] args) {
-        new MultiIntervalStressBenchmark().run();
+        MultiIntervalStressBenchmark bench = new MultiIntervalStressBenchmark();
+        if (args.length == 2) {
+            int edgeCount = Integer.parseInt(args[0]);
+            int k = Integer.parseInt(args[1]);
+            bench.runSingleConfig(edgeCount, k);
+        } else {
+            bench.run();
+        }
+    }
+
+    public void runSingleConfig(int edgeCount, int k) {
+        try {
+            initializeGraph(edgeCount, k);
+            verifyParity(edgeCount, k);
+            gcStabilize();
+            warmup();
+
+            int iters = BENCHMARK_ITERS;
+
+            // Round-robin timed iterations so all 6 methods experience identical CPU P-state/thermal conditions
+            double[] anyS = new double[iters];
+            double[] allS = new double[iters];
+            double[] sweepS = new double[iters];
+            double[] cgNatS = new double[iters];
+            double[] cgLoopS = new double[iters];
+            double[] naiveS = new double[iters];
+            for (int i = 0; i < iters; i++) {
+                anyS[i]    = timeOnce(() -> g.E().hasLabel("event").temporalOverlaps(referenceEdge).with(Temporal.ANY).count().next());
+                allS[i]    = timeOnce(() -> g.E().hasLabel("event").temporalOverlaps(referenceEdge).with(Temporal.ALL).count().next());
+                sweepS[i]  = timeOnce(this::runDirectSweepScan);
+                cgNatS[i]  = timeOnce(this::runChronoGraphNatRel);
+                cgLoopS[i] = timeOnce(this::runChronoGraphLoop);
+                naiveS[i]  = timeOnce(this::runNaiveCartesianScan);
+            }
+
+            double anyMs    = median(anyS);
+            double allMs    = median(allS);
+            double sweepMs  = median(sweepS);
+            double cgNatMs  = median(cgNatS);
+            double cgLoopMs = median(cgLoopS);
+            double naiveMs  = median(naiveS);
+
+            System.out.printf("RESULT|%d|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f%n",
+                    edgeCount, k, anyMs, allMs, sweepMs, cgNatMs, cgLoopMs, naiveMs);
+        } finally {
+            cleanup();
+        }
     }
 
     public void run() {
@@ -80,23 +126,24 @@ public class MultiIntervalStressBenchmark {
                 try {
                     initializeGraph(edgeCount, k);
                     verifyParity(edgeCount, k);
+                    gcStabilize();
                     warmup();
 
-                    int iters = edgeCount >= 500000 ? LARGE_BENCHMARK_ITERS : DEFAULT_BENCHMARK_ITERS;
+                    int iters = BENCHMARK_ITERS;
 
-                    double anyMs = measureAverageMs(() ->
+                    double anyMs = measureMedianMs(() ->
                             g.E().hasLabel("event").temporalOverlaps(referenceEdge).with(Temporal.ANY).count().next(), iters);
 
-                    double allMs = measureAverageMs(() ->
+                    double allMs = measureMedianMs(() ->
                             g.E().hasLabel("event").temporalOverlaps(referenceEdge).with(Temporal.ALL).count().next(), iters);
 
-                    double sweepMs = measureAverageMs(this::runDirectSweepScan, iters);
+                    double sweepMs = measureMedianMs(this::runDirectSweepScan, iters);
 
-                    double cgNatMs = measureAverageMs(this::runChronoGraphNatRel, iters);
+                    double cgNatMs = measureMedianMs(this::runChronoGraphNatRel, iters);
 
-                    double cgLoopMs = measureAverageMs(this::runChronoGraphLoop, iters);
+                    double cgLoopMs = measureMedianMs(this::runChronoGraphLoop, iters);
 
-                    double naiveMs = measureAverageMs(this::runNaiveCartesianScan, iters);
+                    double naiveMs = measureMedianMs(this::runNaiveCartesianScan, iters);
 
                     rows.add(new BenchmarkRow(k, anyMs, allMs, sweepMs, cgNatMs, cgLoopMs, naiveMs));
 
@@ -113,53 +160,47 @@ public class MultiIntervalStressBenchmark {
     }
 
     private void initializeGraph(int edgeCount, int k) {
-        graph = TinkerGraph.open();
-        g = graph.traversal();
-        chronoGraph = new ChronoGraph();
-
-        int numVertices = edgeCount + 1;
-        Vertex[] vertices = new Vertex[numVertices];
-        ChronoVertex[] cVertices = new ChronoVertex[numVertices];
-
-        for (int i = 0; i < numVertices; i++) {
-            vertices[i] = graph.addVertex(T.label, "entity", "name", "v" + i);
-            cVertices[i] = (ChronoVertex) chronoGraph.addVertex("v" + i);
-        }
-
-        // Reference edge with k disjoint intervals (distinct label so target "event" scans skip it)
-        Vertex refOut = vertices[0];
-        Vertex refIn = vertices[1];
+        // Pre-generate deterministic lifetimes so TinkerGraph and ChronoGraph are constructed
+        // in separate contiguous heap phases without interleaving each other's objects.
         refIntervals = generateDisjointIntervals(REF_START, REF_SPAN, k);
         refLifetime = Lifetime.from(refIntervals);
 
-        referenceEdge = g.addE("refEvent").from(refOut).to(refIn)
+        Lifetime[] edgeLifetimes = new Lifetime[edgeCount];
+        for (int i = 1; i < edgeCount; i++) {
+            long baseOffset = (i * 12345L) % (DAY_MS * 10);
+            edgeLifetimes[i] = Lifetime.from(generateDisjointIntervals(baseOffset, REF_SPAN, k));
+        }
+
+        // Phase 1: Build TinkerGraph contiguously
+        graph = TinkerGraph.open();
+        g = graph.traversal();
+        int numVertices = edgeCount + 1;
+        Vertex[] vertices = new Vertex[numVertices];
+        for (int i = 0; i < numVertices; i++) {
+            vertices[i] = graph.addVertex(T.label, "entity", "name", "v" + i);
+        }
+        referenceEdge = g.addE("refEvent").from(vertices[0]).to(vertices[1])
                 .property("ref", true)
                 .next();
         refLifetime.attachTo(referenceEdge);
+        for (int i = 1; i < edgeCount; i++) {
+            Edge e = g.addE("event").from(vertices[i]).to(vertices[i + 1]).next();
+            edgeLifetimes[i].attachTo(e);
+        }
 
+        // Phase 2: Build ChronoGraph contiguously
+        chronoGraph = new ChronoGraph();
+        ChronoVertex[] cVertices = new ChronoVertex[numVertices];
+        for (int i = 0; i < numVertices; i++) {
+            cVertices[i] = (ChronoVertex) chronoGraph.addVertex("v" + i);
+        }
         refPeriods = new ArrayList<>(refLifetime.getIntervalCount());
         for (int idx = 0; idx < refLifetime.getIntervalCount(); idx++) {
             refPeriods.add(new TimePeriod(refLifetime.getStartMillis(idx), refLifetime.getEndMillis(idx)));
         }
-
-        // Build target edges each with k disjoint intervals
         for (int i = 1; i < edgeCount; i++) {
-            int uIdx = i;
-            int vIdx = i + 1;
-
-            Vertex out = vertices[uIdx];
-            Vertex in = vertices[vIdx];
-
-            long baseOffset = (i * 12345L) % (DAY_MS * 10);
-            List<Lifetime.Interval> intervals = generateDisjointIntervals(baseOffset, REF_SPAN, k);
-
-            // 1. T-TinkerPop
-            Lifetime lt = Lifetime.from(intervals);
-            Edge e = g.addE("event").from(out).to(in).next();
-            lt.attachTo(e);
-
-            // 2. ChronoGraph
-            ChronoEdge ce = (ChronoEdge) chronoGraph.addEdge(cVertices[uIdx], cVertices[vIdx], "event");
+            ChronoEdge ce = (ChronoEdge) chronoGraph.addEdge(cVertices[i], cVertices[i + 1], "event");
+            Lifetime lt = edgeLifetimes[i];
             for (int idx = 0; idx < lt.getIntervalCount(); idx++) {
                 ce.addEvent(new TimePeriod(lt.getStartMillis(idx), lt.getEndMillis(idx)));
             }
@@ -286,14 +327,33 @@ public class MultiIntervalStressBenchmark {
         }
     }
 
-    private double measureAverageMs(LongSupplier op, int iters) {
-        long totalNanos = 0L;
+    private double timeOnce(LongSupplier op) {
+        long start = System.nanoTime();
+        sink = op.getAsLong();
+        return (System.nanoTime() - start) / 1_000_000.0;
+    }
+
+    private static double median(double[] samples) {
+        Arrays.sort(samples);
+        int mid = samples.length / 2;
+        return (samples.length % 2 == 1) ? samples[mid] : 0.5 * (samples[mid - 1] + samples[mid]);
+    }
+
+    private double measureMedianMs(LongSupplier op, int iters) {
+        double[] samples = new double[iters];
         for (int i = 0; i < iters; i++) {
-            long start = System.nanoTime();
-            sink = op.getAsLong();
-            totalNanos += (System.nanoTime() - start);
+            samples[i] = timeOnce(op);
         }
-        return totalNanos / (iters * 1_000_000.0);
+        return median(samples);
+    }
+
+    private static void gcStabilize() {
+        System.gc();
+        try {
+            Thread.sleep(100L);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void cleanup() {
@@ -306,6 +366,7 @@ public class MultiIntervalStressBenchmark {
         refLifetime = null;
         chronoGraph = null;
         refPeriods = null;
+        gcStabilize();
     }
 
     private void printLatexSnippet(int edgeCount, List<BenchmarkRow> rows) {

@@ -13,7 +13,7 @@ A comprehensive proof-of-concept demonstrating translation overhead measurement 
 - [Translation Pipeline](#translation-pipeline)
 - [Performance & Optimization](#performance--optimization)
 - [Examples](#examples)
-- [Benchmarks (Journal Paper Tables V–XI)](#benchmarks)
+- [Benchmarks (Journal Paper Tables VI–XI)](#benchmarks)
 - [Correctness & Cross-Engine Parity Verification (`mvn test`)](#testing--cross-engine-parity-verification)
 
 ## Features
@@ -71,20 +71,35 @@ gremlin-temporal-translator-poc/
     │   └── GremlinExecutor.java         # Query execution engine
     │
     └── bench/
-        ├── TranslatorVsNativeBenchmark.java            # Translation overhead & execution comparison
-        ├── ChronoGraphBenchmark.java                   # Table V: OpenSky tBFS & temporalBefore (5 modes)
-        ├── IndexSelectivityTradeoffBenchmark.java      # Table VI: Index selectivity crossover (0.01%–75%) & write cost
-        ├── RepresentationAblationBenchmark.java        # Table VIII: Dynamic String vs ChronoGraph vs Normalized long[]
-        ├── MultiIntervalStressBenchmark.java           # Table IX: Multi-interval scaling (k=1,2,5,10 up to 1M edges)
-        ├── TemporalPageRankBenchmark.java              # Table X: Temporal PageRank vs ChronoGraph Extract+TPR vs Static PR
-        ├── TTinkerPopCapabilitiesScalingBenchmark.java # Table XI: Ligozat (p,q)-calculus, Historical Views, Path Targets
+        ├── TranslatorVsNativeBenchmark.java            # Figure 3: Native vs. Translator (SF10, Flight Single/Multi up to 67.5M edges)
+        ├── TranslatorFairBaselineBenchmark.java        # Table VI: has()-optimized constant-ref & variable-binding ablation
+        ├── ChronoGraphBenchmark.java                   # Table VII: OpenSky tBFS & temporalBefore (5 modes)
+        ├── IndexSelectivityTradeoffBenchmark.java      # Figure 4: Index selectivity crossover (0.01%–75%) & write cost
+        ├── IndexSkewAndMutationBenchmark.java          # Section V-D: Skewed durations, mixed static+dynamic & mutations
+        ├── MemoryAndGcFootprintBenchmark.java          # Section V-D: Post-GC heap bytes/edge & GC pause overhead
+        ├── RepresentationAblationBenchmark.java        # Table VIII: Dynamic String vs ChronoGraph vs Normalized long[] (k=8)
+        ├── MultiIntervalStressBenchmark.java           # Figure 6: Multi-interval scaling (k=1,2,5,10 up to 1M edges)
+        ├── DenseMultiIntervalBenchmark.java            # Section V-G: High-overlap dense regime (100% BB pass rate)
+        ├── PageRankAblationBenchmark.java              # Table IX: Ref Java TPR vs TPop OLTP vs OLAP TPR (16w) vs Static PR (16w)
+        ├── TemporalPageRankBenchmark.java              # Table IX helper: Uncompressed Static PR & CG Extract+TPR parity
+        ├── TTinkerPopCapabilitiesScalingBenchmark.java # Table X: Ligozat (p,q)-calculus, Historical Views, Path Targets
+        ├── GlvCrossLanguageBenchmark.java              # Table XI: Gremlin Server + Embedded/Java GLV benchmark
+        ├── OlapMultiWorkerScalingBenchmark.java        # Figure 7: Multi-threaded GraphComputer (OLAP) scaling (1..16 workers)
+        ├── JanusGraphPersistentBenchmark.java          # Table XII: Unmodified JanusGraph (Cassandra 4.1 CQL / BDB JE) vs TinkerGraph
+        ├── TemporalPathSemanticsBenchmark.java         # Figure 5: Continuous, Pairwise-Continuous, Sequential paths (depths 2–5)
+        ├── OlapAndPathBaselineBenchmark.java           # Additional: 2-hop sack() baseline
         └── TemporalLifetimeStorageBenchmark.java       # lifetime() storage read/write comparison
+├── glv-clients/
+│   ├── python_bench.py                     # Table XI: Python 3.12 GLV client (GraphBinary v1)
+│   ├── js_bench.js                         # Table XI: Node.js 18 JavaScript GLV client (GraphBinary v1)
+│   └── dotnet/                             # Table XI: .NET 8 C# GLV client (GraphBinary v1)
 └── src/test/java/com/temporal/gremlin/
-    ├── PaperBenchmarksCorrectnessTest.java # Column-by-column parity suite for all paper tables (Tables V–XI)
+    ├── PaperBenchmarksCorrectnessTest.java # Parity suite for Table VII, Fig. 4, Table VIII, Fig. 6, Table IX & Table X
     ├── ChronoGraphParityTest.java          # Allen 13 relations, multi-interval & tBFS parity with ChronoGraph
     ├── TemporalPageRankTest.java           # Causal rank propagation & exact 1e-12 score parity with ChronoGraph
     ├── MultiIntervalStressTest.java        # O(1) bounding-box + O(k log k) sweep parity across ANY and ALL
-    └── RepresentationAblationTest.java     # Parity across String, ChronoGraph, Traversal, and Direct modes
+    ├── RepresentationAblationTest.java     # Parity across String, ChronoGraph, Traversal, and Direct modes
+    └── JanusGraphParityTest.java           # Persistent BerkeleyDB JE JanusGraph reopen, views, paths, tBFS & TPR parity
 ```
 
 ## Quick Start
@@ -482,71 +497,122 @@ TranslationResult result = translator.translate(tx);
 
 ## Benchmarks
 
-See [**BENCHMARKS_AND_CORRECTNESS.md**](BENCHMARKS_AND_CORRECTNESS.md) for the complete reproducibility guide and column-by-column parity analysis corresponding to **Tables V–XI** of the T-TinkerPop journal paper.
+See [**BENCHMARKS_AND_CORRECTNESS.md**](BENCHMARKS_AND_CORRECTNESS.md) for the complete reproducibility guide and cross-engine parity analysis corresponding to **Figures 3–7** and **Tables VI–XII** of the T-TinkerPop journal paper.
 
-### 1. OpenSky Scalability & Primitive Operator Benchmark (`ChronoGraphBenchmark` — Paper Table V)
+### 1. OpenSky Scalability & Primitive Operator Benchmark (`ChronoGraphBenchmark` — Paper Table VII)
 Compares T-TinkerPop against ChronoGraph on the OpenSky flight dataset (consolidated multi-interval route edges) for both macro-benchmark (`tbfs` earliest-departure reachability) and micro-benchmark (`temporalBefore` across 5 execution modes: `CG Loop`, `CG NatRel`, `TPop Direct`, `TPop Unindexed`, `TPop Indexed`):
 ```bash
 mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.ChronoGraphBenchmark"
 ```
 
-| Dataset Size | CG `tBFS` (ms) | TPop `tBFS` (ms) | `tBFS` Speedup | CG Loop (ms) | CG NatRel (ms) | TPop Direct (ms) | TPop Unidx. (ms) | TPop Idx. (ms) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **50k** (18,673 routes) | 16.57 | **2.52** | **6.6x** | 1.99 | 1.77 | **0.88** | 1.38 | 3.70 |
-| **100k** (29,150 routes) | 38.68 | **4.65** | **8.3x** | 4.65 | 3.80 | **1.54** | 2.66 | 5.29 |
-| **250k** (53,901 routes) | 96.32 | **11.16** | **8.6x** | 14.37 | 9.57 | **4.32** | 6.84 | 11.49 |
-| **500k** (82,999 routes) | 277.01 | **21.62** | **12.8x** | 28.11 | 19.65 | **8.38** | 13.79 | 16.01 |
-| **1.1M** (136,233 routes) | 650.90 | **42.64** | **15.3x** | 62.50 | 47.07 | **24.30** | 39.04 | 52.45 |
+| Dataset Size | CG `tBFS` (ms) | TPop Parity (ms) | Parity Speedup | TPop Causal (ms) | Causal Speedup | CG Loop (ms) | CG NatRel (ms) | TPop Direct (ms) | TPop Unidx. (ms) | TPop Idx. (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **50k** (18,673 routes) | 18.86 | **1.26** | **15.0x** | 5.30 | 3.6x | 2.06 | **0.74** | 1.30 | 2.69 | 1.34 |
+| **100k** (29,150 routes) | 46.61 | **2.39** | **19.5x** | 12.51 | 3.7x | 6.09 | 2.93 | 4.21 | 6.71 | **2.71** |
+| **500k** (82,999 routes) | 282.98 | **17.21** | **16.5x** | 57.20 | 4.9x | 27.06 | 14.68 | **13.30** | 23.23 | 13.73 |
+| **1.1M** (136,897 routes) | 572.62 | **34.42** | **16.6x** | 106.57 | 5.4x | 59.34 | 30.77 | **23.30** | 41.65 | 30.42 |
 
-### 2. Index Selectivity Crossover & Write-Amplification Trade-off (`IndexSelectivityTradeoffBenchmark` — Paper Table VI)
-Evaluates `temporalOverlaps` across query selectivities from `0.01%` to `75%` on 500,000 multi-interval edges ($k=3$, 1.5M intervals), alongside ingestion write overhead (`198.25 ms` unindexed vs. `481.27 ms` indexed, **2.43x write overhead**):
+### 2. Index Selectivity Crossover, Skewed Durations, Memory/GC & Mutations (`IndexSelectivityTradeoffBenchmark`, `IndexSkewAndMutationBenchmark`, `MemoryAndGcFootprintBenchmark` — Paper Figure 4 & Section V-D)
+Evaluates `temporalDuring` across query selectivities from `0.01%` to `75.00%` on 500,000 multi-interval edges ($k=3$, 1.5M intervals, seed=42; 20 warmups + median of 15 runs on `-Xms16g -Xmx16g`), alongside dual-key bulk ingestion write overhead (`182.49 ms` unindexed vs. `1,449.07 ms` dual-indexed, **7.94x write overhead**):
 ```bash
 mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.IndexSelectivityTradeoffBenchmark"
+mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.IndexSkewAndMutationBenchmark"
+for m in unindexed indexed string chronograph; do
+  mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.MemoryAndGcFootprintBenchmark" -Dexec.args="$m"
+done
 ```
-- **Selective queries (`0.01%`–`1%`)**: `TemporalIndexOptimizationStrategy` achieves up to **623.7x speedup** over unindexed scans (`0.15 ms` vs. `93.55 ms` at `0.01%`) and **1000.7x speedup** over ChronoGraph (`150.10 ms`).
-- **High-selectivity crossover (`>15%`)**: Above ~15% selectivity, sequential primitive scanning (`TPop Unindexed` and `TPop Direct`) outperforms interval-tree probing (`82.34 ms` and `57.76 ms` vs. `167.21 ms` at `50%` selectivity) by avoiding tree pointer chasing and `HashSet` deduplication of multi-interval edges.
+- **Selective queries (`0.01%`–`1%`)**: `TemporalIndexOptimizationStrategy` accelerates selective queries by up to three orders of magnitude (`0.07 ms` vs. `92.89 ms` / **1,301x** at `0.01%`, `0.18 ms` vs. `92.12 ms` / **502x** at `0.1%`, and `1.43 ms` vs. `93.05 ms` / **64.9x** at `1%`, outperforming ChronoGraph's `101.39–103.31 ms`).
+- **High-selectivity crossover (`~40%`)**: Above ~40% selectivity (`134.22 ms` vs. `112.94 ms` at 50%), sequential primitive scanning (`TPop Unindexed` and `TPop Direct`) outperforms interval-tree probing (`126.40 ms` and `57.32 ms` vs. `197.56 ms` at `75%` selectivity).
+- **Skewed durations, mixed static/dynamic, memory/GC & mutations**: On 500K skewed edges (`80%` 1-hr + `20%` 90%-year spans), `endIndex` yields **61.0x–425x** on end-anchored queries and AVL yields **88.6x–779x** on start-anchored queries, while interior `overlaps`/`during` achieve **1.6x** (confirming $O(\log N + R_{\text{overlap}})$). On 50% static (`UNBOUNDED`) + 50% dynamic graphs, selective queries skip the 250K static set in $O(1)$ (**87.1x–164.4x**). At exact `1.0%` edge selectivity (`4,816` matches), unindexed `Lifetime` uses `819.2 B/edge` (`390.6 MB`, `100.10 ms`, **0 GC pauses**), compact dual-indexed uses `2,121.3 B/edge` (`1,011.5 MB`, `2.59x`, `1.67 ms` / **59.9x**, **0 GC pauses**), and dynamic mutations sustain `84.8K ops/s` (`addInterval`), `111.5K ops/s` (`SOFT` aborts), and `69.2K ops/s` (`HARD` cascading splits) unindexed (`65.6K` / `108.3K` / `36.0K ops/s` dual-indexed).
 
 ### 3. Representation Ablation (`RepresentationAblationBenchmark` — Paper Table VIII)
-Isolates the performance impact of T-TinkerPop's normalized primitive `long[]` representation against dynamic ISO-8601 string parsing and ChronoGraph's `TreeSet<ChronoEdgeEvent>` objects across 50K to 1M events:
+Isolates the performance impact of T-TinkerPop's normalized primitive `long[]` representation against dynamic ISO-8601 string parsing and ChronoGraph's `TreeSet<ChronoEdgeEvent>` objects across 50K to 1M events on a synthetic $k=8$ multi-interval graph (`6,250–125,000` consolidated edges):
 ```bash
 mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.RepresentationAblationBenchmark"
 ```
-- Delivers a **54.0x to 96.1x speedup** over dynamic ISO-8601 string parsing (`19.17–19.44 ms` Direct and `29.74–31.83 ms` Traversal vs. `1,697.81–1,743.54 ms` String at 1M events) and outperforms ChronoGraph (`42.34–52.34 ms`).
+- Delivers a **47.6x–78.0x mean speedup** (**44.5x–82.8x** across individual operators) over dynamic ISO-8601 string parsing (`18.14 ms` Direct and `29.07 ms` Traversal vs. `1,383.09 ms` String mean at 1M events) and outperforms ChronoGraph (`49.04 ms` mean, **1.69x–2.70x faster** at 1M).
 
-### 4. Multi-Interval Stress Benchmark (`MultiIntervalStressBenchmark` — Paper Table IX)
-Evaluates `temporalOverlaps` scaling across sub-interval multiplicity $k \in \{1, 2, 5, 10\}$ on up to 1,000,000 distinct edges (10,000,000 intervals):
+### 4. Multi-Interval Stress Benchmark (`MultiIntervalStressBenchmark` & `DenseMultiIntervalBenchmark` — Paper Figure 6)
+Evaluates `temporalOverlaps` scaling across sub-interval multiplicity $k \in \{1, 2, 5, 10\}$ on 100K, 500K, and 1,000,000 distinct edges (both sparse burst and 100%-bounding-box-pass dense interleaved regimes):
 ```bash
 mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.MultiIntervalStressBenchmark"
+for k in 1 2 5 10; do
+  mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.DenseMultiIntervalBenchmark" -Dexec.args="500000 $k"
+done
 ```
-- At 1M edges, as $k$ increases $10\times$ ($1 \to 10$), T-TinkerPop's $O(1)$ outer bounding-box fast-reject + $O(k \log k)$ binary sweep keeps latency nearly constant (`TPop Sweep`: `130.01 ms -> 136.95 ms`; `TPop ANY`: `222.27 ms -> 225.09 ms`; `TPop ALL`: `218.72 ms -> 223.47 ms`), outperforming `CG NatRel` (`855.07 ms`) by **3.80x–6.24x** and `Naive O(k^2)` (`438.44 ms`) by **1.95x–3.20x**.
+- **Sparse burst (1M edges)**: As $k$ increases $10\times$ ($1 \to 10$), `TPop ANY` (`213.35–230.71 ms`, within `8.1%`), `TPop ALL` (`211.12–227.95 ms`, within `8.0%`), and `TPop Sweep` (`140.08–149.80 ms`, within `6.9%`) remain nearly flat, outperforming `CG NatRel` (`887.03 ms`) by **3.84x–5.92x** and `Naive O(k^2)` (`303.28 ms`) by **1.31x–2.02x**.
+- **Dense high-overlap (100% BB pass for $k \ge 2$)**: On 500K edges at $k=10$, `TPop Sweep` (`142.34 ms`) and `TPop ANY` (`202.06 ms`) outperform `CG NatRel` (`425.41 ms`) by **2.10x–2.99x** and `CG Loop` (`342.46 ms`) by **1.69x–2.41x** while tracking L1-resident `Naive O(k^2)` (`135.94 ms`). Scaling to $k \in \{50, 100, 200\}$ (`100K` edges, `100%` BB pass), $O(k \log k)$ `TPop Sweep` pulls ahead of `Naive O(k^2)` by **1.33x** (`37.29` vs. `49.51 ms`), **1.81x** (`59.90` vs. `108.14 ms`), and **2.80x** (`68.45` vs. `191.39 ms`, `2.22x` for Gremlin `TPop ANY`).
 
-### 5. Temporal PageRank Benchmark (`TemporalPageRankBenchmark` — Paper Table X)
-Compares native streaming `g.V().temporalPageRank()` (Rozenshtein & Gionis) against ChronoGraph event extraction + TPR and 20-iteration Static PageRank on OpenSky (50K to 1M flights):
+### 5. Temporal PageRank Ablation (`PageRankAblationBenchmark` & `TemporalPageRankBenchmark` — Paper Table IX)
+Compares standalone primitive-array Reference Java TPR (`0.00e+00` max score diff vs. TPop OLTP), native streaming `g.V().temporalPageRank()`, 16-worker 1-day epoch `OLAP TPR`, and 16-worker 20-iteration `Static PR` on OpenSky (50K to 1M flights):
 ```bash
-mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.TemporalPageRankBenchmark"
+for n in 50000 100000 250000 500000 1000000; do
+  mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.PageRankAblationBenchmark" -Dexec.args="$n"
+done
 ```
-- At 1M flights (128,748 route edges, 10,310 airports), `TPop TPR` completes in **244.04 ms**, outperforming `CG Extract+TPR` (`367.15 ms`, **1.50x speedup**) and 20-iteration `Static PR` (`446.59 ms` on compressed routes, **1.8x speedup**; `3,851.05 ms` on uncompressed multigraph, **15.8x speedup**).
+- At 1M flights (128,748 routes, 10,310 airports), `TPop OLTP TPR` (`224.01 ms`) adds only **1.46x** overhead over raw primitive-array `Ref Java TPR` (`153.25 ms`, down from `2.10x` at 50K), outperforms 16-worker compressed `Static PR` (`386.91 ms`, **1.73x–7.08x**) and uncompressed 1M-edge `Static PR` (`2,939.39 ms`, **13.1x**), while 16-worker `OLAP TPR` completes $\sim 31$ chronological epochs in `626.43 ms`.
 
-### 6. T-TinkerPop-Unique Capabilities Scaling (`TTinkerPopCapabilitiesScalingBenchmark` — Paper Table XI)
-Benchmarks capabilities unique to T-TinkerPop (not supported in ChronoGraph) from 10K to 1M multi-interval edges:
+### 6. Ablation and Scalability of Advanced T-Gremlin Constructs (`TTinkerPopCapabilitiesScalingBenchmark` — Paper Table X)
+Benchmarks higher-level T-Gremlin constructs from 10K to 1M multi-interval edges:
 ```bash
 mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.TTinkerPopCapabilitiesScalingBenchmark"
 ```
-- **Suite A (Ligozat $(p,q)$-Calculus)**: Single-pass `TemporalP.between(precedes, overlaps, ref)` (`294.39 ms` at 1M edges) is **2.60x–3.94x faster** than multi-branch `.or(before, meets, overlaps)` (`767.39 ms`), and $\Pi(4,4)$ generalized zone-vector evaluation runs in `228.53 ms`.
-- **Suite B (Historical Subgraph Views)**: Decorator-propagated `window(t1, t2).out("event")` (`206.42 ms` at 1M edges) is **1.51x faster** than manual 3-step `temporalIntersects` chains (`311.53 ms`), while `atTime(t)` runs in `127.50 ms` and `lifetimeProperty` lookup (`tProp`) in `24.60 ms`.
-- **Suite C (Temporal Path Targets)**: All 4 `tbfs` targets (`EARLIEST_ARRIVAL`, `EARLIEST_DEPARTURE`, `LATEST_DEPARTURE`, `LATEST_ARRIVAL`) scale symmetrically (`707.14–782.62 ms` at 1M edges), and 2-hop bounded-delay `sequentialPath` runs in `1.70–2.94 ms`.
+- **Suite A (Ligozat $(p,q)$-Calculus)**: Single-pass `TemporalP.between(precedes, overlaps, ref)` (`295.70 ms` at 1M edges) is **2.34x–3.94x faster** than multi-branch `.or(before, meets, overlaps)` (`704.94 ms`), and $\Pi(4,4)$ generalized zone-vector evaluation runs in `235.66 ms`.
+- **Suite B (Historical Subgraph Views)**: Decorator-propagated `window(t1, t2).out("event")` (`215.75 ms` at 1M edges) is **1.57x faster** than manual 3-step `temporalIntersects` chains (`339.05 ms`), while `atTime(t)` runs in `125.15 ms` and `lifetimeProperty` lookup (`tProp`) in `34.02 ms`.
+- **Suite C (Temporal Path Targets)**: All 4 `tbfs` targets (`EARLIEST_ARRIVAL`, `EARLIEST_DEPARTURE`, `LATEST_DEPARTURE`, `LATEST_ARRIVAL`) scale symmetrically within ~5% (`1,823.73–1,912.39 ms` at 1M edges), and 2-hop bounded-delay `sequentialPath` runs in `3.87–4.47 ms`.
 
-### 7. Translator vs. Native & Lifetime Storage Benchmarks
+### 7. Cross-Language GLV Portability & Latency (`GlvCrossLanguageBenchmark` + `glv-clients/` — Paper Table XI)
+Evaluates 6 temporal queries on 500,000 OpenSky flights (82,999 routes, 8,906 airports, Hub=`KORD`) across Embedded Java and four remote GraphBinary v1 GLVs (Java, Python 3.12, Node.js 18, .NET 8) against Gremlin Server:
 ```bash
-mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.TranslatorVsNativeBenchmark"
+mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.GlvCrossLanguageBenchmark"
+```
+- **100% exact parity** across all 5 clients on every query (`Q1_Before=30,755`, `Q2_IdxOverlaps=657`, `Q3_LigozatBetween=30,891`, `Q4_Window=17,928`, `Q5_SeqPath=1,000`, `Q6_tBFS=7,707`).
+- Scalar queries (`Q1`–`Q5`) track embedded Java within `0.4–4.1 ms` (`Q1`: `21.25–27.44 ms` vs. `23.34 ms`; `Q2`: `1.30–2.29 ms` vs. `0.91 ms`); `Q6_tBFS` (7,707-entry `Vertex -> Long` map) reflects client GraphBinary decoding (`83.06 ms` Java, `86.53 ms` JS, `103.52 ms` .NET, `144.19 ms` Python vs. `67.03 ms` embedded).
+
+### 8. Multi-Threaded `GraphComputer` (OLAP) Scalability (`OlapMultiWorkerScalingBenchmark` — Paper Figure 7)
+Evaluates shared-memory `TinkerGraphComputer` across `1, 2, 4, 8, 16` worker threads on 500,000 OpenSky flights (82,999 routes, 8,906 airports):
+```bash
+for w in 1 2 4 8 16; do
+  mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.OlapMultiWorkerScalingBenchmark" -Dexec.args="$w"
+done
+```
+- **Monotonic scaling (`1 -> 16` workers in isolated JVM forks)**: Windowed OLAP `pageRank()` scales **2.65x** (`2,630.69 -> 991.97 ms`), BSP `temporalShortestPath` scales **1.54x** (`583.71 -> 379.56 ms`, deterministic `8,236` paths across all worker counts matching `7,082` OLTP-reachable airports), and 1-day epoch BSP `temporalPageRank` scales **2.29x** (`881.08 -> 384.66 ms`, exact `<= 1e-9` OLTP parity at `bucketMillis=0`).
+
+### 9. Persistent Storage Backend Validation: Unmodified JanusGraph on Apache Cassandra 4.1 + Lucene Mixed Range Index (`JanusGraphPersistentBenchmark` & `JanusGraphLuceneIndexBenchmark` — Paper Tables XII & XIII)
+Validates unmodified persistent JanusGraph 1.1.1-SNAPSHOT over **Apache Cassandra 4.1 (CQL)** (fresh transaction per query; BerkeleyDB JE also supported via `--backend berkeleyje`) vs. in-memory TinkerGraph across 50K, 100K, 500K, and 1,000,000 OpenSky flights across 9 temporal workloads (isolated JVM fork & keyspace per scale), plus a persistent **Apache Lucene mixed range index** selectivity sweep (`0.1%`–`75%`) over `(startTime, endTime)` composed with exact `AllenFilterStep` multi-interval post-filtering:
+```bash
+for n in 50000 100000 500000 1000000; do
+  mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.JanusGraphPersistentBenchmark" -Dexec.args="--backend cql /tmp/tpop_jg_cql $n"
+done
+mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.JanusGraphLuceneIndexBenchmark" -Dexec.args="100000"
+```
+- **100% result parity** on all 9 workloads, durable reopen, `DropMode.SOFT`/`HARD`, exact `tBFS` timestamps (`2,103` to `9,342` airports), and `TemporalPageRank` (`maxDiff = 1.80e-6..1.28e-5`). Load time scales monotonically (`50K`: TG `48.4 ms` / JG `11.2 s`; `100K`: `65.0 ms` / `13.3 s`; `500K`: `136.1 ms` / `25.2 s`; `1M`: `203.9 ms` / `39.7 s`). At 1M flights (`128,748` routes), full-scan predicates (`Q1`–`Q3`) narrow to **10.5x–12.3x** (`340.42–380.39 ms`), `Q3_LigozatBetween` beats `Q4_LigozatOr` by **1.31x**, `Q5_WindowView` tracks manual `Q6_ManualWindow` within **6.4%–11.9%** across all scales (`381.74` vs. `341.72 ms` at 1M), and streaming `Q9_TemporalPR` (`644.19 ms`) incurs only a **2.98x** backend ratio.
+- **Persistent Lucene mixed range index (`100K` localized $k=3$ edges, `300K` intervals, Table XIII)**: Adding a standard Lucene mixed index over `(startTime, endTime)` adds only **1.03x** bulk load overhead (`24.17 s` vs. `23.38 s`) while accelerating `temporalDuring(ANY)` by **45.15x** at `0.1%` (`5.85` vs. `264.10 ms`) and **23.00x** at `1%` (`10.91` vs. `251.02 ms`), with 100% match-count parity, a `~32%` warm-cache crossover (`177.94` vs. `256.44 ms` at `25%`; `407.90` vs. `236.79 ms` at `50%`), and a Lucene pagination cliff (`12.16 s`, `0.02x`) at `75%`.
+
+### 10. Translator vs. Native (Paper Figure 3 & Table VI), Temporal Path Semantics (Paper Figure 5), 2-Hop `sack()` Baseline & Lifetime Storage Benchmarks
+`TranslatorVsNativeBenchmark` (Figure 3) and `TranslatorFairBaselineBenchmark` (Table VI) run each configuration in an isolated JVM fork under the uniform 20-warmup / 15-timed-run median protocol (`-Xms16g -Xmx16g -XX:+AlwaysPreTouch`; `30 GB` for `23M` and `82 GB` for `67.5M` edges) with strict match-count parity assertions:
+```bash
+# Figure 3: isolated-JVM forks for sf10 | single | multi
+mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.TranslatorVsNativeBenchmark" -Dexec.args="sf10 -1"
+mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.TranslatorVsNativeBenchmark" -Dexec.args="single -1"
+mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.TranslatorVsNativeBenchmark" -Dexec.args="multi -1"
+
+# Table VI: Fair Translator Baseline (has()-optimized & cross-element variable-binding)
+mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.TranslatorFairBaselineBenchmark" -Dexec.args="single"
+mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.TranslatorFairBaselineBenchmark" -Dexec.args="sf10"
+
+# Figure 5: Temporal Path Semantics (depths 2–5) & 2-Hop sack() Baseline
+mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.TemporalPathSemanticsBenchmark"
+mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.OlapAndPathBaselineBenchmark"
 mvn exec:java -Dexec.mainClass="com.temporal.gremlin.bench.TemporalLifetimeStorageBenchmark"
 ```
+- **Results (20/15 median)**: Client-side translation remains `< 0.1 ms` (`0.049–0.074 ms`) across all scales. Against a clean primitive-`Long` (`startMs`/`endMs`-only) `has()`-optimized constant-reference translator folded into `TinkerGraphStep`, native T-TinkerPop remains **1.01x–1.30x faster** (`Flight 1.1M` & `SF10 2.3M`, `1.28x–1.53x` at `67.5M` edges); against general `where().by()` lowerings, native execution is **2.1x–4.1x faster** (`3.08x–3.70x` at `67.5M` edges); and on cross-element variable-binding queries over primitive `Long` (`where("e2", TemporalP.*("e1"))`, pure Java vs. pure Java), native `TemporalP` is **1.37x–1.85x faster** on multi-inequality `overlaps`/`during`.
 
 ---
 
 ## Testing & Cross-Engine Parity Verification
 
-Run the complete JUnit correctness and cross-engine parity verification suite (**17 tests across 5 test classes**):
+Run the complete JUnit correctness and cross-engine parity verification suite (**18 tests across 6 test classes**):
 
 ```bash
 mvn test
@@ -554,16 +620,20 @@ mvn test
 
 ### Summary of Verified Parity & Expected Semantic Differences
 
-Full details are documented in [**BENCHMARKS_AND_CORRECTNESS.md**](BENCHMARKS_AND_CORRECTNESS.md) and verified by [`PaperBenchmarksCorrectnessTest.java`](src/test/java/com/temporal/gremlin/PaperBenchmarksCorrectnessTest.java):
+Full details are documented in [**BENCHMARKS_AND_CORRECTNESS.md**](BENCHMARKS_AND_CORRECTNESS.md) and verified by [`PaperBenchmarksCorrectnessTest.java`](src/test/java/com/temporal/gremlin/PaperBenchmarksCorrectnessTest.java) and [`JanusGraphParityTest.java`](src/test/java/com/temporal/gremlin/JanusGraphParityTest.java):
 
-| Paper Table | Benchmark Suite | Verified Parity & Expected Semantic Differences |
+| Paper Figure / Table | Benchmark Suite | Verified Parity & Expected Semantic Differences |
 | :--- | :--- | :--- |
-| **Table V** | `ChronoGraphBenchmark` | **`temporalBefore` (5 cols)**: 100% identical match counts across `CG Loop`, `CG NatRel`, `TPop Direct`, `TPop Unindexed`, and `TPop Indexed`.<br>**`tbfs` (2 cols)**: ChronoGraph's `TemporalBreadthFirstSearch` enforces strict `isAfter` ($s_{\text{next}} > f_{\text{prev}}$, excluding zero-delay `meets` transfers) and stores a single `TimePeriod(s, f)` per vertex ordered by $s$ (discarding faster-arriving flights with $s_2 > s_1, f_2 < f_1$). T-TinkerPop allows $s_{\text{next}} \ge f_{\text{prev}}$ and tracks `causalTime[v] = min(bestEnd)` separately from `gamma[v] = min(bestStart)`. Consequently, T-TinkerPop reaches a superset of ChronoGraph's vertices (`tpopReachedCodes.containsAll(cgReachedCodes)`) with $\le$ departure timestamps. When T-TinkerPop is evaluated under ChronoGraph's exact single-metric strict `isAfter` rule, both engines match **100% vertex-for-vertex and timestamp-for-timestamp**. |
-| **Table VI** | `IndexSelectivityTradeoffBenchmark` | **100% Exact Parity**: All 5 columns (`TPop Indexed`, `TPop Unindexed`, `TPop Direct`, `CG NatRel`, `CG Loop`) return identical match counts across all 8 selectivities (`0.01%` to `75%`). |
-| **Table VIII** | `RepresentationAblationBenchmark` | **100% Exact Parity**: All 4 columns (`String`, `CG`, `TPop Traversal`, `TPop Direct`) return identical match counts across `temporalBefore`, `temporalOverlaps`, and `during`. |
-| **Table IX** | `MultiIntervalStressBenchmark` | **100% Exact Parity on `ANY` (5 cols)**: `TPop ANY`, `TPop Sweep`, `CG NatRel`, `CG Loop`, and `Naive O(k^2)` return identical counts for all $k \in \{1, 2, 5, 10\}$.<br>**Expected `ALL` vs. `ANY` Difference**: `TPop ALL` matches direct holistic evaluation 100%, equals `TPop ANY` when $k=1$, and intentionally differs when $k>1$ because `ALL` evaluates whole-lifetime bounds whereas `ANY` evaluates pairwise sub-interval overlaps. |
-| **Table X** | `TemporalPageRankBenchmark` | **100% Score & Vertex Parity**: `TPop TPR` and `CG Extract+TPR` rank the exact same $|V|$ airports and produce **identical per-vertex PageRank scores within `1e-12`**. `Static PR` ranks the same $|V|$ airports with different scores because static PageRank ignores causal time ordering. |
-| **Table XI** | `TTinkerPopCapabilitiesScalingBenchmark` | **100% Exact Parity Across All Sub-Suites**:<br>- **Ligozat**: `Convex [precedes, overlaps]` matches `.or(before, meets, overlaps)` 100%; `Pi(4,4)` matches direct `GeneralizedRelation.between` 100%.<br>- **Views**: `window(t1, t2)` and `atTime(t)` match manual 3-step `temporalIntersects` filter chains 100%; `tProp` returns all active properties in window and filters out future properties.<br>- **Paths**: Forward (`EA`, `ED`) and backward (`LD`, `LA`) target pairs reach identical vertex sets with $\text{ED}(v) < \text{EA}(v)$ and $\text{LD}(v) < \text{LA}(v)$; 2-hop bounded-delay `sequentialPath` matches direct 2-hop delay check 100%. |
+| **Table VI** | `TranslatorFairBaselineBenchmark` | **100% Exact Match-Count Parity**: Native, `has()`-optimized (Java & Groovy), and `where().by()` return identical counts on Flight 1.1M and SF10 2.3M; cross-element variable-binding `where("e2", TemporalP.*("e1"))` matches vanilla `where().by()` 100% across ~205K 2-hop pairs. |
+| **Table VII** | `ChronoGraphBenchmark` | **`temporalBefore` (5 cols)**: 100% identical match counts across `CG Loop`, `CG NatRel`, `TPop Direct`, `TPop Unindexed`, and `TPop Indexed`.<br>**`tbfs` (3 exec cols)**: `TPop Parity (Direct API)` evaluates T-TinkerPop under ChronoGraph's exact single-metric strict-`isAfter` ($s_{\text{next}} > f_{\text{prev}}$) rule, matching ChronoGraph vertex-for-vertex and timestamp-for-timestamp (noting a 1-vertex edge-order race at 50k caused by non-confluence in ChronoGraph's single-metric `gamma[v]`). `TPop Causal (Gremlin)` (`g.V(s).tbfs(EARLIEST_DEPARTURE, t0)`) allows zero-delay `meets` ($s_{\text{next}} \ge f_{\text{prev}}$) and tracks `causalTime[v] = min(bestEnd)` separately from `gamma[v] = min(bestStart)`, reaching an order-independent causal superset of ChronoGraph's vertices with $\le$ departure timestamps. |
+| **Figure 4** | `IndexSelectivityTradeoffBenchmark` / `IndexSkewAndMutationBenchmark` | **100% Exact Parity**: All 5 modes return identical counts across all 8 selectivities (`0.01%–75%`), all 10 skewed-duration queries (80% short + 20% long-lived), and all 3 mixed 50%-static+dynamic queries. |
+| **Table VIII** | `RepresentationAblationBenchmark` | **100% Exact Parity**: All 4 representations (`String`, `CG`, `TPop Traversal`, `TPop Direct`) return identical match counts across `temporalBefore`, `temporalOverlaps`, and `temporalDuring`. |
+| **Figure 6** | `MultiIntervalStressBenchmark` / `DenseMultiIntervalBenchmark` | **100% Exact Parity on `ANY` (5 modes)**: `TPop ANY`, `TPop Sweep`, `CG NatRel`, `CG Loop`, and `Naive O(k^2)` return identical counts for all $k \in \{1, 2, 5, 10\}$ across both sparse burst and 100%-BB-pass dense regimes.<br>**Expected `ALL` vs. `ANY` Difference**: `TPop ALL` matches direct holistic evaluation 100%, equals `TPop ANY` when $k=1$, and intentionally differs when $k>1$. |
+| **Table IX** | `PageRankAblationBenchmark` / `TemporalPageRankBenchmark` | **100% Score & Vertex Parity**: `Ref Java TPR` matches `TPop OLTP TPR` to `0.00e+00` max diff (`CG Extract+TPR` within `1e-12`). `Static PR` ranks the same $|V|$ airports with different scores because static PageRank ignores causal time ordering. |
+| **Table X** | `TTinkerPopCapabilitiesScalingBenchmark` | **100% Exact Parity Across All Sub-Suites**:<br>- **Ligozat**: `Convex [precedes, overlaps]` matches `.or(before, meets, overlaps)` 100%; `Pi(4,4)` matches direct `GeneralizedRelation.between` 100%.<br>- **Views**: `window(t1, t2)` and `atTime(t)` match manual 3-step `temporalIntersects` filter chains 100%; `tProp` returns all active properties in window and filters out future properties.<br>- **Paths**: Forward (`EA`, `ED`) and backward (`LD`, `LA`) target pairs reach identical vertex sets with $\text{ED}(v) < \text{EA}(v)$ and $\text{LD}(v) < \text{LA}(v)$; 2-hop bounded-delay `sequentialPath` matches direct 2-hop delay check 100%. |
+| **Table XI** | `GlvCrossLanguageBenchmark` | **100% Exact Cross-Language Parity**: Embedded Java and remote Java, Python, JavaScript, and .NET GLVs over GraphBinary v1 return identical counts and map sizes across all 6 temporal queries. |
+| **Figure 7** | `OlapMultiWorkerScalingBenchmark` | **100% OLTP/OLAP & Cross-Worker Determinism**: Exact `<= 1e-9` OLTP parity for `TemporalPageRankVertexProgram` (`bucketMillis=0`), exact 3-hop reachable set (`7,082`) and strictly deterministic `8,236`-path set for `TempSP`, and identical `Windowed PR`/`OLAP TPR` scores across `1..16` workers. |
+| **Table XII** | `JanusGraphPersistentBenchmark` / `JanusGraphParityTest` | **100% Storage-Agnostic Parity (Cassandra 4.1 CQL & BerkeleyDB JE)**: Durable reopen, `DropMode.SOFT`/`HARD`, `atTime`/`window` views (`out`, `values`, `has`, `union`, `where`, `path`), all 9 OpenSky workloads up to 1M flights, exact `tBFS` timestamps, and `TemporalPageRank` scores match TinkerGraph. |
 
 ## Performance Insights
 
