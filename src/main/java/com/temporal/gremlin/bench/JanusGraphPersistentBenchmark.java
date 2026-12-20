@@ -190,29 +190,41 @@ public class JanusGraphPersistentBenchmark {
         long minS = Long.MAX_VALUE, maxE = Long.MIN_VALUE;
         int cnt = 0;
 
-        try (BufferedReader br = new BufferedReader(new FileReader(CSV_PATH))) {
-            br.readLine();
-            String line;
-            while ((line = br.readLine()) != null && cnt < flightLimit) {
-                String[] p = line.split(",");
-                if (p.length < 9) continue;
-                String o = p[5].trim(), d = p[6].trim();
-                if (o.isEmpty() || d.isEmpty()) continue;
-                long s, e;
-                try {
-                    s = OffsetDateTime.parse(p[7].trim(), CSV_FMT).toInstant().toEpochMilli();
-                    e = OffsetDateTime.parse(p[8].trim(), CSV_FMT).toInstant().toEpochMilli();
-                } catch (Exception ex) { continue; }
-                if (s >= e) continue;
-                if (s < minS) minS = s;
-                if (e > maxE) maxE = e;
-                airportCodes.add(o);
-                airportCodes.add(d);
-                String key = o + "->" + d;
-                routes.computeIfAbsent(key, k -> new ArrayList<>()).add(new Lifetime.Interval(s, e));
-                rO.putIfAbsent(key, o);
-                rD.putIfAbsent(key, d);
-                cnt++;
+        // Parse OpenSky CSVs sequentially across monthly files until flightLimit is reached
+        File datasetsDir = new File("datasets");
+        File[] csvFiles = datasetsDir.listFiles((dir, name) -> name.startsWith("flightlist_") && name.endsWith(".csv"));
+        if (csvFiles == null || csvFiles.length == 0) {
+            csvFiles = new File[]{new File(CSV_PATH)};
+        } else {
+            Arrays.sort(csvFiles, Comparator.comparing(File::getName));
+        }
+
+        for (File csvFile : csvFiles) {
+            if (cnt >= flightLimit) break;
+            try (BufferedReader br = new BufferedReader(new FileReader(csvFile))) {
+                br.readLine();
+                String line;
+                while ((line = br.readLine()) != null && cnt < flightLimit) {
+                    String[] p = line.split(",");
+                    if (p.length < 9) continue;
+                    String o = p[5].trim(), d = p[6].trim();
+                    if (o.isEmpty() || d.isEmpty()) continue;
+                    long s, e;
+                    try {
+                        s = OffsetDateTime.parse(p[7].trim(), CSV_FMT).toInstant().toEpochMilli();
+                        e = OffsetDateTime.parse(p[8].trim(), CSV_FMT).toInstant().toEpochMilli();
+                    } catch (Exception ex) { continue; }
+                    if (s >= e) continue;
+                    if (s < minS) minS = s;
+                    if (e > maxE) maxE = e;
+                    airportCodes.add(o);
+                    airportCodes.add(d);
+                    String key = o + "->" + d;
+                    routes.computeIfAbsent(key, k -> new ArrayList<>()).add(new Lifetime.Interval(s, e));
+                    rO.putIfAbsent(key, o);
+                    rD.putIfAbsent(key, d);
+                    cnt++;
+                }
             }
         }
 
