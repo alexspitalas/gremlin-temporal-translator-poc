@@ -1,5 +1,9 @@
 package com.temporal.gremlin.bench;
 
+import com.temporal.gremlin.benchmark.BenchmarkContext;
+import com.temporal.gremlin.benchmark.BenchmarkGroup;
+import com.temporal.gremlin.benchmark.BenchmarkTask;
+
 import com.tinkerpop.blueprints.TimePeriod;
 import org.apache.tinkerpop.gremlin.process.traversal.Temporal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
@@ -35,7 +39,13 @@ import java.util.function.LongSupplier;
  *   5. ChronoGraph Direct Loop: manual event iteration
  *   6. Naive Cartesian Product: O(k^2) brute force
  */
-public class MultiIntervalStressBenchmark {
+public class MultiIntervalStressBenchmark implements BenchmarkTask {
+
+    @Override public String getId() { return "multi-interval"; }
+    @Override public String getName() { return "Figure 6 (fig:multi-interval-chronograph): Multi-Interval Traversal Scalability (k=1..10)"; }
+    @Override public String getDescription() { return "Evaluates scaling with k disjoint intervals across ANY, ALL, plane-sweep, and ChronoGraph."; }
+    @Override public BenchmarkGroup getGroup() { return BenchmarkGroup.PAPER; }
+    @Override public void run(BenchmarkContext ctx) throws Exception { main(new String[0]); }
 
     private static final int WARMUP_ITERS = 20;
     private static final int BENCHMARK_ITERS = 15;

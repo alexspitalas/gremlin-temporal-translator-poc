@@ -1,5 +1,9 @@
 package com.temporal.gremlin.bench;
 
+import com.temporal.gremlin.benchmark.BenchmarkContext;
+import com.temporal.gremlin.benchmark.BenchmarkGroup;
+import com.temporal.gremlin.benchmark.BenchmarkTask;
+
 import com.tinkerpop.blueprints.TimeInstant;
 import com.tinkerpop.blueprints.TimePeriod;
 import org.apache.tinkerpop.gremlin.process.computer.search.path.TemporalPathTarget;
@@ -38,7 +42,13 @@ import java.util.*;
  *      - T-TinkerPop Unindexed (folded Gremlin traversal scan)
  *      - T-TinkerPop Indexed (automated TemporalTinkerIndex IntervalTree pushdown)
  */
-public class ChronoGraphBenchmark {
+public class ChronoGraphBenchmark implements BenchmarkTask {
+
+    @Override public String getId() { return "chronograph"; }
+    @Override public String getName() { return "Table VII (tab:chronograph-comparison): OpenSky ChronoGraph vs T-TinkerPop (tBFS & Operators)"; }
+    @Override public String getDescription() { return "Compares Temporal BFS reachability and Allen operators across 5 execution modes on the OpenSky flight dataset."; }
+    @Override public BenchmarkGroup getGroup() { return BenchmarkGroup.PAPER; }
+    @Override public void run(BenchmarkContext ctx) throws Exception { main(new String[0]); }
 
     private static final int WARMUP_ITERATIONS = 20;
     private static final int BFS_ITERATIONS = 15;

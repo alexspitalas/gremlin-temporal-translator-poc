@@ -1,5 +1,9 @@
 package com.temporal.gremlin.bench;
 
+import com.temporal.gremlin.benchmark.BenchmarkContext;
+import com.temporal.gremlin.benchmark.BenchmarkGroup;
+import com.temporal.gremlin.benchmark.BenchmarkTask;
+
 import org.apache.tinkerpop.gremlin.process.computer.search.path.TemporalPathTarget;
 import org.apache.tinkerpop.gremlin.process.traversal.Temporal;
 import org.apache.tinkerpop.gremlin.process.traversal.TemporalP;
@@ -24,7 +28,13 @@ import java.util.function.LongSupplier;
  * 3) Temporal Path-Finding Optimality Criteria: tbfs(EARLIEST_ARRIVAL, EARLIEST_DEPARTURE, LATEST_DEPARTURE, LATEST_ARRIVAL)
  *    and bounded-waiting-time multi-hop journeys sequentialPath(minDelay, maxDelay).
  */
-public class TTinkerPopCapabilitiesScalingBenchmark {
+public class TTinkerPopCapabilitiesScalingBenchmark implements BenchmarkTask {
+
+    @Override public String getId() { return "capabilities"; }
+    @Override public String getName() { return "Table X (tab:ttinkerpop-unique-scaling): Scaling of T-TinkerPop Unique Capabilities"; }
+    @Override public String getDescription() { return "Evaluates Ligozat (p,q)-calculus, historical subgraph views, and temporal path optimality criteria."; }
+    @Override public BenchmarkGroup getGroup() { return BenchmarkGroup.PAPER; }
+    @Override public void run(BenchmarkContext ctx) throws Exception { main(new String[0]); }
 
     private static final int[] GRAPH_SIZES = {10_000, 50_000, 100_000, 500_000, 1_000_000};
     private static final int WARMUP_ITERS  = 20;

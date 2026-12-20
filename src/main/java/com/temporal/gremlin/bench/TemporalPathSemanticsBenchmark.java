@@ -1,5 +1,9 @@
 package com.temporal.gremlin.bench;
 
+import com.temporal.gremlin.benchmark.BenchmarkContext;
+import com.temporal.gremlin.benchmark.BenchmarkGroup;
+import com.temporal.gremlin.benchmark.BenchmarkTask;
+
 import org.apache.tinkerpop.gremlin.process.traversal.Operator;
 import org.apache.tinkerpop.gremlin.process.traversal.Order;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
@@ -26,7 +30,13 @@ import java.util.function.LongSupplier;
  * from the highest-degree hub airport (KLAX), across path depths d in {2, 3, 4, 5} and result limits
  * L in {100, 1_000, 10_000} under the uniform 16 GB warm-JVM median protocol.
  */
-public class TemporalPathSemanticsBenchmark {
+public class TemporalPathSemanticsBenchmark implements BenchmarkTask {
+
+    @Override public String getId() { return "path-semantics"; }
+    @Override public String getName() { return "Figure 5 (fig:path-semantics): Temporal Path Semantics (Continuous, Pairwise, Sequential)"; }
+    @Override public String getDescription() { return "Evaluates Continuous, Pairwise-Continuous, and Sequential path traversal across depths 2-5 hops and limits 100-10k."; }
+    @Override public BenchmarkGroup getGroup() { return BenchmarkGroup.PAPER; }
+    @Override public void run(BenchmarkContext ctx) throws Exception { main(new String[0]); }
 
     private static final String CSV_PATH = "datasets/flightlist_20190101_20190131.csv";
     private static final DateTimeFormatter CSV_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ssXXX");

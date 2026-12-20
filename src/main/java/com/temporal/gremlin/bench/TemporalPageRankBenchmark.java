@@ -1,5 +1,9 @@
 package com.temporal.gremlin.bench;
 
+import com.temporal.gremlin.benchmark.BenchmarkContext;
+import com.temporal.gremlin.benchmark.BenchmarkGroup;
+import com.temporal.gremlin.benchmark.BenchmarkTask;
+
 import com.tinkerpop.blueprints.TimePeriod;
 import org.apache.tinkerpop.gremlin.process.computer.ComputerResult;
 import org.apache.tinkerpop.gremlin.process.computer.ranking.pagerank.PageRankVertexProgram;
@@ -35,7 +39,13 @@ import java.util.function.LongSupplier;
  *
  * Evaluated on the OpenSky Network real-world flight dataset.
  */
-public class TemporalPageRankBenchmark {
+public class TemporalPageRankBenchmark implements BenchmarkTask {
+
+    @Override public String getId() { return "pagerank"; }
+    @Override public String getName() { return "Table IX (tab:temporal-pagerank): Temporal PageRank on OpenSky"; }
+    @Override public String getDescription() { return "Compares T-TinkerPop stream TPR vs ChronoGraph stream TPR vs Static TinkerPop PageRank on OpenSky."; }
+    @Override public BenchmarkGroup getGroup() { return BenchmarkGroup.PAPER; }
+    @Override public void run(BenchmarkContext ctx) throws Exception { main(new String[0]); }
 
     private static final int WARMUP_ITERS = 20;
     private static final int BENCHMARK_ITERS = 15;

@@ -1,5 +1,9 @@
 package com.temporal.gremlin.bench;
 
+import com.temporal.gremlin.benchmark.BenchmarkContext;
+import com.temporal.gremlin.benchmark.BenchmarkGroup;
+import com.temporal.gremlin.benchmark.BenchmarkTask;
+
 import com.tinkerpop.blueprints.TimePeriod;
 import org.apache.tinkerpop.gremlin.process.traversal.Temporal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
@@ -35,7 +39,13 @@ import java.util.function.LongSupplier;
  *   3. T-TinkerPop Normalized epochMillis: timestamps normalized once at ingestion
  *      into Lifetime / epochMillis long arrays, evaluated via numeric operations.
  */
-public class RepresentationAblationBenchmark {
+public class RepresentationAblationBenchmark implements BenchmarkTask {
+
+    @Override public String getId() { return "representation-ablation"; }
+    @Override public String getName() { return "Table VIII (tab:representation-ablation-chronograph): Representation Ablation (String vs CG vs TPop)"; }
+    @Override public String getDescription() { return "Compares dynamic ISO-8601 string parsing vs ChronoGraph objects vs TPop normalized epochMillis."; }
+    @Override public BenchmarkGroup getGroup() { return BenchmarkGroup.PAPER; }
+    @Override public void run(BenchmarkContext ctx) throws Exception { main(new String[0]); }
 
     private static final int WARMUP_ITERS = 20;
     private static final int BENCHMARK_ITERS = 15;

@@ -1,5 +1,9 @@
 package com.temporal.gremlin.bench;
 
+import com.temporal.gremlin.benchmark.BenchmarkContext;
+import com.temporal.gremlin.benchmark.BenchmarkGroup;
+import com.temporal.gremlin.benchmark.BenchmarkTask;
+
 import com.tinkerpop.blueprints.TimePeriod;
 import org.apache.tinkerpop.gremlin.process.traversal.Temporal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
@@ -33,7 +37,13 @@ import java.util.function.LongSupplier;
  *      Performs 15 global C2 JIT warmup iterations across all 5 engines before measuring any tier,
  *      followed by 10 per-tier warmups and 25 timed runs per tier, reporting median (and mean +/- std).
  */
-public class IndexSelectivityTradeoffBenchmark {
+public class IndexSelectivityTradeoffBenchmark implements BenchmarkTask {
+
+    @Override public String getId() { return "index-selectivity"; }
+    @Override public String getName() { return "Figure 4 (fig:index-selectivity-tradeoff): Index Selectivity Crossover & Ingestion Overhead"; }
+    @Override public String getDescription() { return "Compares ingestion write penalty and query selectivity crossover across 0.01% to 75% on 500k edges (k=3)."; }
+    @Override public BenchmarkGroup getGroup() { return BenchmarkGroup.PAPER; }
+    @Override public void run(BenchmarkContext ctx) throws Exception { main(new String[0]); }
 
     private static final int INGEST_WARMUP_TRIALS = 20;
     private static final int INGEST_TIMED_TRIALS  = 15;

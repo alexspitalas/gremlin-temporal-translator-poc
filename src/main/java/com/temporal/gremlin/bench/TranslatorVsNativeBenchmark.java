@@ -1,5 +1,9 @@
 package com.temporal.gremlin.bench;
 
+import com.temporal.gremlin.benchmark.BenchmarkContext;
+import com.temporal.gremlin.benchmark.BenchmarkGroup;
+import com.temporal.gremlin.benchmark.BenchmarkTask;
+
 import com.temporal.gremlin.executor.GremlinExecutor;
 import com.temporal.gremlin.query.TemporalQuerySpec;
 import com.temporal.gremlin.translator.TemporalGremlinTranslator;
@@ -36,7 +40,13 @@ import java.util.TimeZone;
  * Usage:
  *   java -Xms16g -Xmx16g -XX:+AlwaysPreTouch ... TranslatorVsNativeBenchmark <sf10|single|multi> <limit>
  */
-public class TranslatorVsNativeBenchmark {
+public class TranslatorVsNativeBenchmark implements BenchmarkTask {
+
+    @Override public String getId() { return "translator-vs-native"; }
+    @Override public String getName() { return "Translator Overhead vs Native T-Gremlin Execution"; }
+    @Override public String getDescription() { return "Measures 4-phase translation pipeline latency and compares native vs translated execution."; }
+    @Override public BenchmarkGroup getGroup() { return BenchmarkGroup.TRANSLATOR; }
+    @Override public void run(BenchmarkContext ctx) throws Exception { main(new String[0]); }
 
     private static final int WARMUP_ITERATIONS = 20;
     private static final int TIMED_ITERATIONS  = 15;
