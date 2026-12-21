@@ -1,13 +1,18 @@
 package com.temporal.gremlin.bench;
 
+import org.apache.tinkerpop.gremlin.process.traversal.Order;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
+import org.apache.tinkerpop.gremlin.process.traversal.Scope;
 import org.apache.tinkerpop.gremlin.process.traversal.Temporal;
 import org.apache.tinkerpop.gremlin.process.traversal.TemporalP;
+import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
+import org.apache.tinkerpop.gremlin.structure.Column;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
 import org.apache.tinkerpop.gremlin.structure.temporal.Lifetime;
+import org.apache.tinkerpop.gremlin.tinkergraph.process.traversal.step.sideEffect.TinkerGraphStep;
 import org.apache.tinkerpop.gremlin.tinkergraph.process.traversal.strategy.optimization.TemporalIndexOptimizationStrategy;
 import org.apache.tinkerpop.gremlin.tinkergraph.structure.TinkerGraph;
 
@@ -92,7 +97,7 @@ public class LdbcRawSf1HeterogeneousBenchmark {
             }
         }
 
-        boolean nativeMode = "native".equals(mode) || "indexed".equals(mode);
+        boolean nativeMode = "native".equals(mode) || "indexed".equals(mode) || "multihop-native".equals(mode);
         boolean createIndex = "indexed".equals(mode);
 
         System.out.printf("====================================================================================================%n");
@@ -114,6 +119,10 @@ public class LdbcRawSf1HeterogeneousBenchmark {
             runWhereBySuite(g);
         } else if ("indexed".equals(mode)) {
             runIndexedSuite(lg.graph, g);
+        } else if ("multihop-native".equals(mode)) {
+            runMultiHopNativeSuite(g, lg.samplePersonIds);
+        } else if ("multihop-has-long".equals(mode)) {
+            runMultiHopHasLongSuite(g, lg.samplePersonIds);
         } else {
             throw new IllegalArgumentException("Unknown mode: " + mode);
         }
@@ -205,25 +214,91 @@ public class LdbcRawSf1HeterogeneousBenchmark {
         Lifetime earlyRef = Lifetime.from(EARLY_CUTOFF, REF_END);
         Lifetime broadRef = Lifetime.from(REF_START, REF_END);
 
-        // 1. Selective early-deletion end-anchored probe: temporalBefore(2011-03-01) across ALL 20.2M edges!
-        long c1Cost = gCost.E().temporalBefore(earlyRef).count().next();
+        // 1. Selective early-deletion end-anchored probe: temporalBefore(2011-03-01) across ALL 21.14M edges
+        GraphTraversal<Edge, Long> t1 = gCost.E().temporalBefore(earlyRef).count();
+        long c1Cost = t1.next();
+        boolean p1Indexed = ((TinkerGraphStep<?, ?>) t1.asAdmin().getStartStep()).wasLastExecutionTemporalIndexed();
         long c1Rule = gRule.E().temporalBefore(earlyRef).count().next();
         long c1Scan = gNoIdx.E().temporalBefore(earlyRef).count().next();
         if (c1Cost != c1Rule || c1Cost != c1Scan) throw new IllegalStateException("Idx parity mismatch (earlyBefore)");
+        System.out.printf("PLAN|D_Idx_EarlyBefore_Cost|path=%s|matches=%d%n", p1Indexed ? "INDEX" : "SCAN", c1Cost);
 
         bench("D_Idx_EarlyBefore_Cost", () -> gCost.E().temporalBefore(earlyRef).count().next());
         bench("D_Idx_EarlyBefore_Rule", () -> gRule.E().temporalBefore(earlyRef).count().next());
         bench("D_Idx_EarlyBefore_Scan", () -> gNoIdx.E().temporalBefore(earlyRef).count().next());
 
-        // 2. High-selectivity broad temporalIntersects(2011-06..2012-06) across ALL 20.2M edges (incl. static UNBOUNDED!)
-        long c2Cost = gCost.E().temporalIntersects(broadRef).count().next();
+        // 2. High-selectivity broad temporalIntersects(2011-06..2012-06) across ALL 21.14M edges (incl. static UNBOUNDED!)
+        GraphTraversal<Edge, Long> t2 = gCost.E().temporalIntersects(broadRef).count();
+        long c2Cost = t2.next();
+        boolean p2Indexed = ((TinkerGraphStep<?, ?>) t2.asAdmin().getStartStep()).wasLastExecutionTemporalIndexed();
         long c2Rule = gRule.E().temporalIntersects(broadRef).count().next();
         long c2Scan = gNoIdx.E().temporalIntersects(broadRef).count().next();
         if (c2Cost != c2Rule || c2Cost != c2Scan) throw new IllegalStateException("Idx parity mismatch (broadIntersects)");
+        System.out.printf("PLAN|D_Idx_BroadIntersects_Cost|path=%s|matches=%d%n", p2Indexed ? "INDEX" : "SCAN", c2Cost);
 
         bench("D_Idx_BroadIntersects_Cost", () -> gCost.E().temporalIntersects(broadRef).count().next());
         bench("D_Idx_BroadIntersects_Rule", () -> gRule.E().temporalIntersects(broadRef).count().next());
         bench("D_Idx_BroadIntersects_Scan", () -> gNoIdx.E().temporalIntersects(broadRef).count().next());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void runMultiHopNativeSuite(GraphTraversalSource g, Object[] seedPersons) {
+        Date wS = new Date(REF_START), wE = new Date(REF_END), snap = new Date(SNAP_TIME);
+
+        // Q1: 3-hop windowed social-interest aggregation across dynamic knows/likes and static Tag
+        bench("E_Q1_3HopWinTagAgg", () -> sumMapValues((Map<Object, Long>) g.V(seedPersons)
+                .window(wS, wE)
+                .out("knows").out("likes").out("hasTag")
+                .groupCount().next()));
+
+        // Q2: 3-hop cross-element Allen TemporalP.during(knows) + Tag groupCount + Top-10 ranking
+        bench("E_Q2_2HopDuringTopK", () -> sumMapValues((Map<Object, Long>) g.V(seedPersons)
+                .outE("knows").as("k").inV()
+                .outE("likes").as("l").where("l", TemporalP.during("k"))
+                .inV().out("hasTag")
+                .groupCount().order(Scope.local).by(Column.values, Order.desc).limit(Scope.local, 10).next()));
+
+        // Q3: Full-graph point-in-time snapshot mixing dynamic Forum/Person with static Place + Top-10 ranking
+        bench("E_Q3_SnapForumPlaceTopK", () -> sumMapValues((Map<Object, Long>) g.V().hasLabel("Forum")
+                .atTime(snap)
+                .out("hasMember").out("isLocatedIn")
+                .groupCount().order(Scope.local).by(Column.values, Order.desc).limit(Scope.local, 10).next()));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void runMultiHopHasLongSuite(GraphTraversalSource g, Object[] seedPersons) {
+        // Fair primitive-Long translator equivalents (explicit per-hop boundary predicates)
+        bench("E_Q1_3HopWinTagAgg", () -> sumMapValues((Map<Object, Long>) g.V(seedPersons)
+                .has(START_MS, P.lt(REF_END)).has(END_MS, P.gt(REF_START))
+                .outE("knows").has(START_MS, P.lt(REF_END)).has(END_MS, P.gt(REF_START)).inV()
+                .has(START_MS, P.lt(REF_END)).has(END_MS, P.gt(REF_START))
+                .outE("likes").has(START_MS, P.lt(REF_END)).has(END_MS, P.gt(REF_START)).inV()
+                .has(START_MS, P.lt(REF_END)).has(END_MS, P.gt(REF_START))
+                .outE("hasTag").has(START_MS, P.lt(REF_END)).has(END_MS, P.gt(REF_START)).inV()
+                .has(START_MS, P.lt(REF_END)).has(END_MS, P.gt(REF_START))
+                .groupCount().next()));
+
+        bench("E_Q2_2HopDuringTopK", () -> sumMapValues((Map<Object, Long>) g.V(seedPersons)
+                .outE("knows").as("k").inV()
+                .outE("likes").as("l")
+                .where("l", P.gt("k")).by(START_MS).by(START_MS)
+                .where("l", P.lt("k")).by(END_MS).by(END_MS)
+                .inV().out("hasTag")
+                .groupCount().order(Scope.local).by(Column.values, Order.desc).limit(Scope.local, 10).next()));
+
+        bench("E_Q3_SnapForumPlaceTopK", () -> sumMapValues((Map<Object, Long>) g.V().hasLabel("Forum")
+                .has(START_MS, P.lte(SNAP_TIME)).has(END_MS, P.gt(SNAP_TIME))
+                .outE("hasMember").has(START_MS, P.lte(SNAP_TIME)).has(END_MS, P.gt(SNAP_TIME)).inV()
+                .has(START_MS, P.lte(SNAP_TIME)).has(END_MS, P.gt(SNAP_TIME))
+                .outE("isLocatedIn").has(START_MS, P.lte(SNAP_TIME)).has(END_MS, P.gt(SNAP_TIME)).inV()
+                .has(START_MS, P.lte(SNAP_TIME)).has(END_MS, P.gt(SNAP_TIME))
+                .groupCount().order(Scope.local).by(Column.values, Order.desc).limit(Scope.local, 10).next()));
+    }
+
+    private static long sumMapValues(Map<Object, Long> m) {
+        long s = 0L;
+        for (Long v : m.values()) s += v;
+        return s;
     }
 
     private static void bench(String name, LongSupplier op) {

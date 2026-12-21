@@ -95,20 +95,33 @@ public class JanusGraphLuceneIndexBenchmark {
             Date sampleS = new Date(BASE_MS + YEAR_MS / 2);
             Date sampleE = new Date(BASE_MS + YEAR_MS / 2 + (long) (YEAR_MS * 0.01));
             Lifetime sampleLt = Lifetime.from(sampleS, sampleE);
-            ExternalTemporalRangeIndexStrategy extIdxStrategy = ExternalTemporalRangeIndexStrategy.build().create();
-            GraphTraversalSource gExp = jgLucene.traversal().withStrategies(extIdxStrategy);
+            long maxSpanMs = (long) (YEAR_MS * 0.30);
+            ExternalTemporalRangeIndexStrategy extIdxGuarded = ExternalTemporalRangeIndexStrategy.build()
+                    .maxQuerySpanMillis(maxSpanMs).create();
+            ExternalTemporalRangeIndexStrategy extIdxUnguarded = ExternalTemporalRangeIndexStrategy.build().create();
+
+            GraphTraversalSource gExp = jgLucene.traversal().withStrategies(extIdxGuarded);
             String explainStr = gExp.E()
                     .temporalDuring(sampleLt).with(Temporal.ANY)
                     .count().explain().toString();
             String profileStr = gExp.E()
                     .temporalDuring(sampleLt).with(Temporal.ANY)
                     .count().profile().next().toString();
+            // Confirm broad span (50%) cleanly skips Lucene pushdown under the maxQuerySpanMillis safeguard
+            Lifetime broadSampleLt = Lifetime.from(BASE_MS + YEAR_MS / 4, BASE_MS + (3 * YEAR_MS) / 4);
+            String explainBroadStr = gExp.E()
+                    .temporalDuring(broadSampleLt).with(Temporal.ANY)
+                    .count().explain().toString();
             jgLucene.tx().rollback();
-            System.out.println("EXPLAIN (ExternalTemporalRangeIndexStrategy -> Lucene + AllenFilterStep):\n" + explainStr);
-            System.out.println("PROFILE (confirming Lucene temporalBoundsIdx):\n" + profileStr);
+            System.out.println("EXPLAIN 1% (ExternalTemporalRangeIndexStrategy -> Lucene + AllenFilterStep):\n" + explainStr);
+            System.out.println("PROFILE 1% (confirming Lucene temporalBoundsIdx):\n" + profileStr);
+            System.out.println("EXPLAIN 50% (maxQuerySpanMillis safeguard -> CQL scan fallback):\n" + explainBroadStr);
             if (!explainStr.contains("JanusGraphStep") || !explainStr.contains(Lifetime.START_TIME)
                     || !profileStr.contains("temporalBoundsIdx")) {
                 throw new IllegalStateException("Expected JanusGraph to fold ExternalTemporalRangeIndexStrategy into temporalBoundsIdx");
+            }
+            if (explainBroadStr.contains(Lifetime.START_TIME)) {
+                throw new IllegalStateException("Expected maxQuerySpanMillis safeguard to skip Lucene pushdown at 50% span");
             }
 
             // Release generator arrays
@@ -116,17 +129,16 @@ public class JanusGraphLuceneIndexBenchmark {
             System.gc();
             Thread.sleep(100L);
 
-            System.out.printf("%-10s | %9s | %12s | %8s | %12s | %8s | %10s%n",
-                    "Select.", "Matches", "CQL Scan(ms)", "RelIQR", "CQL+Luc(ms)", "RelIQR", "Speedup");
-            System.out.println("-".repeat(84));
+            System.out.printf("%-10s | %9s | %12s | %8s | %12s | %8s | %10s | %8s%n",
+                    "Select.", "Matches", "CQL Scan(ms)", "RelIQR", "Guarded(ms)", "RelIQR", "Speedup", "Path");
+            System.out.println("-".repeat(96));
 
             for (double sel : SELECTIVITIES) {
                 long span = (long) (YEAR_MS * sel);
                 long qS = BASE_MS + (YEAR_MS - span) / 2;
                 long qE = qS + span;
-                Date dS = new Date(qS);
-                Date dE = new Date(qE);
                 Lifetime qLt = Lifetime.from(qS, qE);
+                String path = span <= maxSpanMs ? "LUCENE" : "SCAN";
 
                 LongSupplier unidxOp = () -> {
                     GraphTraversalSource g = jgUnidx.traversal();
@@ -136,12 +148,12 @@ public class JanusGraphLuceneIndexBenchmark {
                         jgUnidx.tx().rollback();
                     }
                 };
-                LongSupplier luceneOp = () -> {
-                    GraphTraversalSource g = jgLucene.traversal().withStrategies(extIdxStrategy);
+                LongSupplier luceneGuardedOp = () -> {
+                    GraphTraversalSource g = jgLucene.traversal().withStrategies(extIdxGuarded);
                     try {
-                        // Automated Section IV-F pushdown: ExternalTemporalRangeIndexStrategy injects
-                        // sound outer-bounding-box bounds (startTime < qE && endTime > qS) folded into Lucene,
-                        // followed by exact AllenFilterStep multi-interval post-filtering.
+                        // Automated Section IV-F pushdown with maxQuerySpanMillis safeguard:
+                        // narrow spans fold (startTime < qE && endTime > qS) into Lucene;
+                        // broad spans (>30% timeline) bypass Lucene to avoid deep-pagination cliffs.
                         return g.E()
                                 .temporalDuring(qLt).with(Temporal.ANY)
                                 .count().next();
@@ -152,18 +164,37 @@ public class JanusGraphLuceneIndexBenchmark {
 
                 // Strict 100% match-count parity assertion before timing
                 long cUnidx = unidxOp.getAsLong();
-                long cLucene = luceneOp.getAsLong();
+                long cLucene = luceneGuardedOp.getAsLong();
                 if (cUnidx != cLucene) {
                     throw new IllegalStateException(String.format(
                             "LUCENE PARITY MISMATCH at sel=%.2f%%: unidx=%d vs lucene=%d",
                             sel * 100.0, cUnidx, cLucene));
                 }
 
-                double[] sUnidx = measureMedianAndRelIqr(unidxOp);
-                double[] sLucene = measureMedianAndRelIqr(luceneOp);
-                System.out.printf("JG_LUCENE|sel=%.2f%%|matches=%d|unidxMs=%.2f|unidxIQR=%.1f%%|luceneMs=%.2f|luceneIQR=%.1f%%|speedup=%.2fx%n",
+                double[] sUnidx = measureMedianAndRelIqr(unidxOp, WARMUP_ITERS, TIMED_ITERS);
+                double[] sLucene = measureMedianAndRelIqr(luceneGuardedOp, WARMUP_ITERS, TIMED_ITERS);
+                System.out.printf("JG_LUCENE|sel=%.2f%%|matches=%d|unidxMs=%.2f|unidxIQR=%.1f%%|guardedMs=%.2f|guardedIQR=%.1f%%|speedup=%.2fx|path=%s%n",
                         sel * 100.0, cUnidx, sUnidx[0], sUnidx[1], sLucene[0], sLucene[1],
-                        sUnidx[0] / Math.max(sLucene[0], 0.001));
+                        sUnidx[0] / Math.max(sLucene[0], 0.001), path);
+
+                // Also measure unguarded Lucene on broad spans (>=50%) to quantify the deep-pagination cliff avoided
+                if (span > maxSpanMs) {
+                    LongSupplier unguardedOp = () -> {
+                        GraphTraversalSource g = jgLucene.traversal().withStrategies(extIdxUnguarded);
+                        try {
+                            return g.E().temporalDuring(qLt).with(Temporal.ANY).count().next();
+                        } finally {
+                            jgLucene.tx().rollback();
+                        }
+                    };
+                    long cUng = unguardedOp.getAsLong();
+                    if (cUng != cUnidx) {
+                        throw new IllegalStateException("Unguarded Lucene parity mismatch at sel=" + sel);
+                    }
+                    double[] sUng = measureMedianAndRelIqr(unguardedOp, 2, 5);
+                    System.out.printf("JG_LUCENE_UNGUARDED|sel=%.2f%%|matches=%d|unguardedMs=%.2f|unguardedIQR=%.1f%%|vsScan=%.2fx%n",
+                            sel * 100.0, cUng, sUng[0], sUng[1], sUnidx[0] / Math.max(sUng[0], 0.001));
+                }
                 System.out.flush();
             }
         } finally {
@@ -238,20 +269,20 @@ public class JanusGraphLuceneIndexBenchmark {
         }
     }
 
-    private static double[] measureMedianAndRelIqr(LongSupplier op) {
-        for (int w = 0; w < WARMUP_ITERS; w++) {
+    private static double[] measureMedianAndRelIqr(LongSupplier op, int warmupIters, int timedIters) {
+        for (int w = 0; w < warmupIters; w++) {
             sink = op.getAsLong();
         }
-        double[] samples = new double[TIMED_ITERS];
-        for (int i = 0; i < TIMED_ITERS; i++) {
+        double[] samples = new double[timedIters];
+        for (int i = 0; i < timedIters; i++) {
             long s = System.nanoTime();
             sink = op.getAsLong();
             samples[i] = (System.nanoTime() - s) / 1_000_000.0;
         }
         Arrays.sort(samples);
-        double median = samples[TIMED_ITERS / 2];
-        double q1 = samples[TIMED_ITERS / 4];
-        double q3 = samples[(3 * TIMED_ITERS) / 4];
+        double median = samples[timedIters / 2];
+        double q1 = samples[timedIters / 4];
+        double q3 = samples[(3 * timedIters) / 4];
         double relIqr = median > 0 ? ((q3 - q1) / median) * 100.0 : 0.0;
         return new double[]{median, relIqr};
     }

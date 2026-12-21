@@ -48,6 +48,14 @@ public class TransactionConcurrencySmallValidation {
             runPhantomWriteSkew(threads, 40);
         }
 
+        System.out.println("\n[Workload 3] High-Degree Hub Cascade Contention (d=1,000 Timed Edges, dropInterval(HARD) vs. Concurrent addE)");
+        System.out.printf("%-8s | %10s | %10s | %10s | %12s | %10s | %10s%n",
+                "Threads", "Committed", "Aborted", "Time(ms)", "Commit tx/s", "FinalEdges", "Violations");
+        System.out.println("-".repeat(86));
+        for (int threads : threadCounts) {
+            runHubCascadeContention(threads, 1_000, 20);
+        }
+
         System.out.println("\nALL 4.5 CONCURRENT ISOLATION CHECKS PASSED (0 INTEGRITY VIOLATIONS, 0 PHANTOMS).");
     }
 
@@ -209,6 +217,94 @@ public class TransactionConcurrencySmallValidation {
             }
             System.out.printf("%-8d | %10d | %10d | %10d | %10d%n",
                     threads, rounds, totalCommitted, totalAborted, doubleInserts);
+        } finally {
+            graph.close();
+        }
+    }
+
+    private static void runHubCascadeContention(int threads, int hubDegree, int opsPerThread) throws Exception {
+        TinkerTransactionGraph graph = TinkerTransactionGraph.open();
+        try {
+            graph.createIndex(Lifetime.TEMPORAL_INTERVALS, Vertex.class);
+            graph.createIndex(Lifetime.TEMPORAL_INTERVALS, Edge.class);
+            GraphTraversalSource g = graph.traversal();
+
+            Object hubId = g.addV("hub").lifetime(0L, 100_000L).next().id();
+            Object[] neighborIds = new Object[hubDegree];
+            for (int i = 0; i < hubDegree; i++) {
+                neighborIds[i] = g.addV("leaf").property("idx", i).lifetime(0L, 100_000L).next().id();
+                g.V(hubId).as("h").V(neighborIds[i]).as("n")
+                        .addE("link").from("h").to("n").lifetime(0L, 100_000L).iterate();
+            }
+            graph.tx().commit();
+
+            ExecutorService pool = Executors.newFixedThreadPool(threads);
+            CountDownLatch startGate = new CountDownLatch(1);
+            AtomicInteger committed = new AtomicInteger();
+            AtomicInteger aborted = new AtomicInteger();
+            List<Callable<Void>> tasks = new ArrayList<>();
+
+            for (int t = 0; t < threads; t++) {
+                final int tid = t;
+                tasks.add(() -> {
+                    startGate.await();
+                    for (int op = 0; op < opsPerThread; op++) {
+                        boolean isCascader = (threads == 1) ? (op % 2 == 0) : (tid == 0);
+                        long sliceStart = (op % 20) * 2_000L + 500L;
+                        long sliceEnd = sliceStart + 500L;
+                        GraphTraversalSource txG = graph.tx().begin();
+                        try {
+                            if (isCascader) {
+                                // Carve [sliceStart, sliceEnd) from hub and cascade HARD across all d=1,000 incident edges
+                                txG.V(hubId).dropInterval(sliceStart, sliceEnd, Lifetime.DropMode.HARD).iterate();
+                            } else {
+                                int nbr = (tid * 37 + op * 17) % hubDegree;
+                                // Insert edge spanning [sliceStart - 100, sliceEnd + 100): conflicts with cascade on same hub
+                                txG.V(hubId).as("h").V(neighborIds[nbr]).as("n")
+                                        .addE("link").from("h").to("n")
+                                        .lifetime(sliceStart - 100L, sliceEnd + 100L).iterate();
+                            }
+                            txG.tx().commit();
+                            committed.incrementAndGet();
+                        } catch (TransactionException | IllegalArgumentException | IllegalStateException ex) {
+                            try { txG.tx().rollback(); } catch (Exception ignored) {}
+                            aborted.incrementAndGet();
+                        }
+                    }
+                    return null;
+                });
+            }
+
+            long t0 = System.nanoTime();
+            startGate.countDown();
+            List<Future<Void>> futures = pool.invokeAll(tasks);
+            for (Future<Void> f : futures) f.get();
+            double elapsedMs = (System.nanoTime() - t0) / 1_000_000.0;
+            pool.shutdown();
+
+            // Verify Eq. (1) across every surviving edge on the hub
+            int violations = 0;
+            long finalEdges = 0;
+            GraphTraversalSource checkG = graph.tx().begin();
+            Iterator<Edge> it = graph.edges();
+            while (it.hasNext()) {
+                Edge e = it.next();
+                finalEdges++;
+                Lifetime eLt = Lifetime.getLifetimeFromProperties(e);
+                Lifetime uLt = Lifetime.getLifetimeFromProperties(e.outVertex());
+                Lifetime vLt = Lifetime.getLifetimeFromProperties(e.inVertex());
+                if (!uLt.intersection(vLt).contains(eLt)) {
+                    violations++;
+                }
+            }
+            checkG.tx().rollback();
+
+            if (violations > 0) {
+                throw new IllegalStateException("Hub cascade Eq. (1) VIOLATIONS DETECTED: " + violations);
+            }
+            double tps = committed.get() / Math.max(elapsedMs / 1000.0, 1e-6);
+            System.out.printf("%-8d | %10d | %10d | %10.2f | %12.0f | %10d | %10d%n",
+                    threads, committed.get(), aborted.get(), elapsedMs, tps, finalEdges, violations);
         } finally {
             graph.close();
         }
