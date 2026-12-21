@@ -27,7 +27,7 @@ import java.util.function.LongSupplier;
  */
 public class OptimizerSmallGraphValidation {
 
-    private static final int WARMUP = 15;
+    private static final int WARMUP = 20;
     private static final int RUNS = 15;
     private static volatile long sink;
 

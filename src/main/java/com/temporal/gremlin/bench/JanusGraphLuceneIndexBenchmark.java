@@ -1,8 +1,8 @@
 package com.temporal.gremlin.bench;
 
-import org.apache.tinkerpop.gremlin.process.traversal.P;
 import org.apache.tinkerpop.gremlin.process.traversal.Temporal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
+import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.ExternalTemporalRangeIndexStrategy;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
 import org.apache.tinkerpop.gremlin.structure.temporal.Lifetime;
@@ -91,18 +91,25 @@ public class JanusGraphLuceneIndexBenchmark {
             System.out.printf("LOAD|edges=%d|k=%d|unidxSec=%.2f|luceneSec=%.2f|writeOverhead=%.2fx%n",
                     numEdges, K, unidxLoadSec, luceneLoadSec, luceneLoadSec / Math.max(unidxLoadSec, 1e-6));
 
-            // Print traversal explain() once to confirm mixed index usage
+            // Print traversal explain() once to confirm automatic ExternalTemporalRangeIndexStrategy + Lucene mixed index usage
             Date sampleS = new Date(BASE_MS + YEAR_MS / 2);
             Date sampleE = new Date(BASE_MS + YEAR_MS / 2 + (long) (YEAR_MS * 0.01));
             Lifetime sampleLt = Lifetime.from(sampleS, sampleE);
-            GraphTraversalSource gExp = jgLucene.traversal();
+            ExternalTemporalRangeIndexStrategy extIdxStrategy = ExternalTemporalRangeIndexStrategy.build().create();
+            GraphTraversalSource gExp = jgLucene.traversal().withStrategies(extIdxStrategy);
             String explainStr = gExp.E()
-                    .has(Lifetime.START_TIME, P.lt(sampleE))
-                    .has(Lifetime.END_TIME, P.gt(sampleS))
                     .temporalDuring(sampleLt).with(Temporal.ANY)
                     .count().explain().toString();
+            String profileStr = gExp.E()
+                    .temporalDuring(sampleLt).with(Temporal.ANY)
+                    .count().profile().next().toString();
             jgLucene.tx().rollback();
-            System.out.println("EXPLAIN (Lucene + AllenFilterStep):\n" + explainStr);
+            System.out.println("EXPLAIN (ExternalTemporalRangeIndexStrategy -> Lucene + AllenFilterStep):\n" + explainStr);
+            System.out.println("PROFILE (confirming Lucene temporalBoundsIdx):\n" + profileStr);
+            if (!explainStr.contains("JanusGraphStep") || !explainStr.contains(Lifetime.START_TIME)
+                    || !profileStr.contains("temporalBoundsIdx")) {
+                throw new IllegalStateException("Expected JanusGraph to fold ExternalTemporalRangeIndexStrategy into temporalBoundsIdx");
+            }
 
             // Release generator arrays
             src = null; dst = null; lts = null;
@@ -130,12 +137,12 @@ public class JanusGraphLuceneIndexBenchmark {
                     }
                 };
                 LongSupplier luceneOp = () -> {
-                    GraphTraversalSource g = jgLucene.traversal();
+                    GraphTraversalSource g = jgLucene.traversal().withStrategies(extIdxStrategy);
                     try {
-                        // Exact Section IV-F pattern: coarse outer-bounding-box Lucene pre-filter + exact AllenFilterStep
+                        // Automated Section IV-F pushdown: ExternalTemporalRangeIndexStrategy injects
+                        // sound outer-bounding-box bounds (startTime < qE && endTime > qS) folded into Lucene,
+                        // followed by exact AllenFilterStep multi-interval post-filtering.
                         return g.E()
-                                .has(Lifetime.START_TIME, P.lt(dE))
-                                .has(Lifetime.END_TIME, P.gt(dS))
                                 .temporalDuring(qLt).with(Temporal.ANY)
                                 .count().next();
                     } finally {
