@@ -2,6 +2,7 @@ package com.temporal.gremlin.bench;
 
 import org.apache.tinkerpop.gremlin.process.computer.Computer;
 import org.apache.tinkerpop.gremlin.process.computer.traversal.step.map.PageRank;
+import org.apache.tinkerpop.gremlin.process.traversal.Temporal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
@@ -141,6 +142,33 @@ public class RaphtoryComparisonJavaRunner {
                         () -> tc.E().window(dS, dE).count().next(),
                         pw, "win," + qS + "," + qE);
             }
+
+            // Core T-TinkerPop Allen interval operators on 500K multi-interval edges (k=3)
+            long dur1Span = (long) (yearMs * 0.01);
+            long dur1S = baseMs + (yearMs - dur1Span) / 2, dur1E = dur1S + dur1Span;
+            Lifetime dur1Lt = Lifetime.from(dur1S, dur1E);
+            runJavaPair("S_During_1%_ANY",
+                    () -> tu.E().temporalDuring(dur1Lt).with(Temporal.ANY).count().next(),
+                    () -> tc.E().temporalDuring(dur1Lt).with(Temporal.ANY).count().next(),
+                    pw, "during_any," + dur1S + "," + dur1E);
+
+            long bef25S = baseMs + (long) (yearMs * 0.10), bef25E = bef25S + 3_600_000L;
+            Lifetime bef25Lt = Lifetime.from(bef25S, bef25E);
+            runJavaPair("S_Before_ANY",
+                    () -> tu.E().temporalBefore(bef25Lt).with(Temporal.ANY).count().next(),
+                    () -> tc.E().temporalBefore(bef25Lt).with(Temporal.ANY).count().next(),
+                    pw, "before_any," + bef25S + "," + bef25E);
+            runJavaPair("S_Before_ALL",
+                    () -> tu.E().temporalBefore(bef25Lt).count().next(),
+                    () -> tc.E().temporalBefore(bef25Lt).count().next(),
+                    pw, "before_all," + bef25S + "," + bef25E);
+
+            long ovS = baseMs + yearMs / 2, ovE = ovS + (long) (yearMs * 0.01);
+            Lifetime ovLt = Lifetime.from(ovS, ovE);
+            runJavaPair("S_Overlaps_ANY",
+                    () -> tu.E().temporalOverlaps(ovLt).with(Temporal.ANY).count().next(),
+                    () -> tc.E().temporalOverlaps(ovLt).with(Temporal.ANY).count().next(),
+                    pw, "overlaps_any," + ovS + "," + ovE);
         }
         gUnidx.close();
         gIdx.close();
@@ -266,6 +294,28 @@ public class RaphtoryComparisonJavaRunner {
                     () -> tu.V().window(dMin, dMid).out("flight").count().next(),
                     () -> tc.V().window(dMin, dMid).out("flight").count().next(),
                     pw, "out1hop," + minTs + "," + tMid);
+
+            // Core T-TinkerPop Allen operators on real-world 500K OpenSky multi-interval routes
+            long osBefS = minTs + (long) (spanTotal * 0.25), osBefE = osBefS + 3_600_000L;
+            Lifetime osBefLt = Lifetime.from(osBefS, osBefE);
+            runJavaPair("OS_Before_ANY",
+                    () -> tu.E().temporalBefore(osBefLt).with(Temporal.ANY).count().next(),
+                    () -> tc.E().temporalBefore(osBefLt).with(Temporal.ANY).count().next(),
+                    pw, "before_any," + osBefS + "," + osBefE);
+            runJavaPair("OS_Before_ALL",
+                    () -> tu.E().temporalBefore(osBefLt).count().next(),
+                    () -> tc.E().temporalBefore(osBefLt).count().next(),
+                    pw, "before_all," + osBefS + "," + osBefE);
+
+            Lifetime osDurLt = Lifetime.from(w1S, w1E);
+            runJavaPair("OS_During_1%_ANY",
+                    () -> tu.E().temporalDuring(osDurLt).with(Temporal.ANY).count().next(),
+                    () -> tc.E().temporalDuring(osDurLt).with(Temporal.ANY).count().next(),
+                    pw, "during_any," + w1S + "," + w1E);
+            runJavaPair("OS_Overlaps_ANY",
+                    () -> tu.E().temporalOverlaps(osDurLt).with(Temporal.ANY).count().next(),
+                    () -> tc.E().temporalOverlaps(osDurLt).with(Temporal.ANY).count().next(),
+                    pw, "overlaps_any," + w1S + "," + w1E);
 
             // Windowed PageRank (16 workers on TinkerGraphComputer, 20 iterations)
             LongSupplier pr16Op = () -> gUnidx.traversal()
