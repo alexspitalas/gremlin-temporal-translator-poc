@@ -15,6 +15,9 @@ struct QuerySpec {
     op: String,
     q_s: i64,
     q_e: i64,
+    seed: u64,
+    p1: i64,
+    p2: i64,
     expected: usize,
 }
 
@@ -33,22 +36,22 @@ fn read_vm_hwm_mb() -> f64 {
     -1.0
 }
 
-fn measure<F: Fn() -> usize>(f: F) -> (usize, f64, f64) {
+fn measure_custom<F: Fn() -> usize>(f: F, warmup: usize, runs: usize) -> (usize, f64, f64) {
     let mut last = 0usize;
-    for _ in 0..WARMUP_ITERS {
+    for _ in 0..warmup {
         last = black_box(f());
     }
-    let mut samples = Vec::with_capacity(TIMED_ITERS);
-    for _ in 0..TIMED_ITERS {
+    let mut samples = Vec::with_capacity(runs);
+    for _ in 0..runs {
         let t0 = Instant::now();
         let c = black_box(f());
         samples.push(t0.elapsed().as_secs_f64() * 1000.0);
         debug_assert_eq!(c, last);
     }
     samples.sort_by(|a, b| a.total_cmp(b));
-    let med = samples[TIMED_ITERS / 2];
-    let q1 = samples[TIMED_ITERS / 4];
-    let q3 = samples[(3 * TIMED_ITERS) / 4];
+    let med = samples[runs / 2];
+    let q1 = samples[runs / 4];
+    let q3 = samples[(3 * runs) / 4];
     let rel_iqr = if med > 1e-6 { ((q3 - q1) / med) * 100.0 } else { 0.0 };
     (last, med, rel_iqr)
 }
@@ -59,7 +62,7 @@ fn load_persistent_graph(csv_path: &str) -> (PersistentGraph, usize, f64) {
     for (idx, line_res) in BufReader::with_capacity(1 << 20, file).lines().enumerate() {
         let line = line_res.expect("read line");
         if idx == 0 {
-            continue; // skip header
+            continue;
         }
         let mut it = line.split(',');
         let u: u64 = it.next().unwrap().parse().unwrap();
@@ -96,34 +99,25 @@ fn load_queries(path: &str) -> Vec<QuerySpec> {
             op: p[1].to_string(),
             q_s: p[2].parse().unwrap(),
             q_e: p[3].parse().unwrap(),
-            expected: p[4].parse().unwrap(),
+            seed: p[4].parse().unwrap(),
+            p1: p[5].parse().unwrap(),
+            p2: p[6].parse().unwrap(),
+            expected: p[7].parse().unwrap(),
         });
     }
     out
 }
 
-/// Pure native Rust (zero Python/FFI, zero per-edge heap allocation, full 24-thread Rayon parallelism)
-/// Allen interval evaluations over Raphtory 0.19.8 PersistentGraph.
-/// Uses Raphtory's native pre-filtering (before/window/at) + parallel node-partitioned out_edges()
-/// iteration over lazy HistoryTimestamp iterators.
+/// Core Allen predicates in pure native Rust (zero Python/FFI, zero per-edge heap allocation)
 fn eval_before_any(g: &PersistentGraph, q_s: i64) -> usize {
-    // Allen precedes(ANY): exists interval [s, e) with e < q_s.
-    // Every matching edge has at least one deletion strictly inside g.before(q_s) = (-inf, q_s).
     let view = g.before(q_s);
     view.nodes()
         .par_iter()
-        .map(|n| {
-            n.out_edges()
-                .iter()
-                .filter(|e| !e.deletions().is_empty())
-                .count()
-        })
+        .map(|n| n.out_edges().iter().filter(|e| !e.deletions().is_empty()).count())
         .sum()
 }
 
 fn eval_before_all(g: &PersistentGraph, q_s: i64) -> usize {
-    // Allen precedes(ALL): all intervals [s, e) satisfy e < q_s <=> latest deletion on FULL edge < q_s
-    // and latest addition < latest deletion (all intervals closed before q_s).
     let view = g.before(q_s);
     view.nodes()
         .par_iter()
@@ -148,8 +142,6 @@ fn eval_before_all(g: &PersistentGraph, q_s: i64) -> usize {
 }
 
 fn eval_during_any(g: &PersistentGraph, q_s: i64, q_e: i64) -> usize {
-    // Allen during(ANY): exists [s, e) with s > q_s && e < q_e.
-    // Every matching edge appears in g.window(q_s, q_e); inspect exact paired (adds, dels) lazily.
     let view = g.window(q_s, q_e);
     view.nodes()
         .par_iter()
@@ -173,8 +165,6 @@ fn eval_during_any(g: &PersistentGraph, q_s: i64, q_e: i64) -> usize {
 }
 
 fn eval_overlaps_any(g: &PersistentGraph, q_s: i64, q_e: i64) -> usize {
-    // Allen overlaps(ANY): exists [s, e) with s < q_s < e < q_e.
-    // Every matching edge is alive at instant q_s, so g.at(q_s) is a sound point candidate pre-filter.
     let view = g.at(q_s);
     view.nodes()
         .par_iter()
@@ -197,6 +187,178 @@ fn eval_overlaps_any(g: &PersistentGraph, q_s: i64, q_e: i64) -> usize {
         .sum()
 }
 
+/// Extract scoped [max(s, w_s), min(e, w_e)) intervals of an edge inside [w_s, w_e).
+fn scoped_intervals(g: &PersistentGraph, u: u64, v: u64, w_s: i64, w_e: i64) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    if let Some(full) = g.edge(u, v) {
+        for (s, e) in full.history().t().iter().zip(full.deletions().t().iter()) {
+            let cs = s.max(w_s);
+            let ce = e.min(w_e);
+            if cs < ce {
+                out.push((cs, ce));
+            }
+        }
+    }
+    out
+}
+
+/// Custom hand-coded Rust DFS for k-hop delay-bounded sequential simple paths with destination criterion (dst % 10 == 0).
+/// Raphtory has NO native support for delay-bounded multi-interval sequential paths, so users must implement this manually.
+fn eval_seq_path(
+    g: &PersistentGraph,
+    seed: u64,
+    w_s: i64,
+    w_e: i64,
+    hops: usize,
+    min_delay: i64,
+    max_delay: i64,
+) -> usize {
+    let view = g.window(w_s, w_e);
+    fn dfs(
+        g: &PersistentGraph,
+        view: &raphtory::db::graph::views::window_graph::WindowedGraph<PersistentGraph>,
+        cur: u64,
+        depth: usize,
+        hops: usize,
+        w_s: i64,
+        w_e: i64,
+        min_delay: i64,
+        max_delay: i64,
+        visited: &mut Vec<u64>,
+        prev_ivs: &[(i64, i64)],
+    ) -> usize {
+        let Some(node) = view.node(cur) else {
+            return 0;
+        };
+        let mut total = 0usize;
+        for edge in node.out_edges().iter() {
+            let nxt = edge.dst().id().as_u64().unwrap();
+            if visited.contains(&nxt) {
+                continue;
+            }
+            if depth + 1 == hops && (nxt % 10) != 0 {
+                continue;
+            }
+            let cur_ivs = scoped_intervals(g, cur, nxt, w_s, w_e);
+            if cur_ivs.is_empty() {
+                continue;
+            }
+            let next_active: Vec<(i64, i64)> = if depth == 0 {
+                cur_ivs
+            } else {
+                // Two-pointer / window filter: keep cur interval (s2, e2) iff exists prev (s1, e1) with min_delay <= s2 - e1 <= max_delay
+                let mut filtered = Vec::new();
+                let mut j = 0usize;
+                for &(s2, e2) in &cur_ivs {
+                    while j < prev_ivs.len() && s2 - prev_ivs[j].1 > max_delay {
+                        j += 1;
+                    }
+                    if j < prev_ivs.len() && s2 - prev_ivs[j].1 >= min_delay {
+                        filtered.push((s2, e2));
+                    }
+                }
+                filtered
+            };
+            if next_active.is_empty() {
+                continue;
+            }
+            if depth + 1 == hops {
+                total += 1;
+            } else {
+                visited.push(nxt);
+                total += dfs(
+                    g,
+                    view,
+                    nxt,
+                    depth + 1,
+                    hops,
+                    w_s,
+                    w_e,
+                    min_delay,
+                    max_delay,
+                    visited,
+                    &next_active,
+                );
+                visited.pop();
+            }
+        }
+        total
+    }
+
+    let mut visited = Vec::with_capacity(hops + 1);
+    visited.push(seed);
+    dfs(g, &view, seed, 0, hops, w_s, w_e, min_delay, max_delay, &mut visited, &[])
+}
+
+/// Custom hand-coded Rust DFS for k-hop continuous simple paths (non-empty cumulative intersection across all hops)
+/// with destination criterion (dst % 10 == 0). Not natively supported by Raphtory.
+fn eval_cont_path(g: &PersistentGraph, seed: u64, w_s: i64, w_e: i64, hops: usize) -> usize {
+    let view = g.window(w_s, w_e);
+    fn intersect(a: &[(i64, i64)], b: &[(i64, i64)]) -> Vec<(i64, i64)> {
+        let mut out = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < a.len() && j < b.len() {
+            let s = a[i].0.max(b[j].0);
+            let e = a[i].1.min(b[j].1);
+            if s < e {
+                out.push((s, e));
+            }
+            if a[i].1 < b[j].1 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        out
+    }
+
+    fn dfs(
+        g: &PersistentGraph,
+        view: &raphtory::db::graph::views::window_graph::WindowedGraph<PersistentGraph>,
+        cur: u64,
+        depth: usize,
+        hops: usize,
+        w_s: i64,
+        w_e: i64,
+        visited: &mut Vec<u64>,
+        acc: &[(i64, i64)],
+    ) -> usize {
+        let Some(node) = view.node(cur) else {
+            return 0;
+        };
+        let mut total = 0usize;
+        for edge in node.out_edges().iter() {
+            let nxt = edge.dst().id().as_u64().unwrap();
+            if visited.contains(&nxt) {
+                continue;
+            }
+            if depth + 1 == hops && (nxt % 10) != 0 {
+                continue;
+            }
+            let cur_ivs = scoped_intervals(g, cur, nxt, w_s, w_e);
+            if cur_ivs.is_empty() {
+                continue;
+            }
+            let next_acc = if depth == 0 { cur_ivs } else { intersect(acc, &cur_ivs) };
+            if next_acc.is_empty() {
+                continue;
+            }
+            if depth + 1 == hops {
+                total += 1;
+            } else {
+                visited.push(nxt);
+                total += dfs(g, view, nxt, depth + 1, hops, w_s, w_e, visited, &next_acc);
+                visited.pop();
+            }
+        }
+        total
+    }
+
+    let mut visited = Vec::with_capacity(hops + 1);
+    visited.push(seed);
+    dfs(g, &view, seed, 0, hops, w_s, w_e, &mut visited, &[])
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 4 {
@@ -206,12 +368,14 @@ fn main() {
     let tag = &args[1];
     let csv_path = &args[2];
     let queries_path = &args[3];
+    let threads = rayon::current_num_threads();
 
     let (g, n_intervals, load_ms) = load_persistent_graph(csv_path);
     let rss_after_load = read_vm_hwm_mb();
     println!(
-        "RUST_LOAD|{}|nodes={}|edges={}|intervals={}|loadMs={:.2}|peakRssMB={:.1}",
+        "RUST_LOAD|{}|t={}|nodes={}|edges={}|intervals={}|loadMs={:.2}|peakRssMB={:.1}",
         tag,
+        threads,
         g.count_nodes(),
         g.count_edges(),
         n_intervals,
@@ -222,12 +386,68 @@ fn main() {
     let queries = load_queries(queries_path);
     for q in &queries {
         let (cnt, med_ms, rel_iqr) = match q.op.as_str() {
-            "at" => measure(|| g.at(q.q_s).count_edges()),
-            "win" => measure(|| g.window(q.q_s, q.q_e).count_edges()),
-            "before_any" => measure(|| eval_before_any(&g, q.q_s)),
-            "before_all" => measure(|| eval_before_all(&g, q.q_s)),
-            "during_any" => measure(|| eval_during_any(&g, q.q_s, q.q_e)),
-            "overlaps_any" => measure(|| eval_overlaps_any(&g, q.q_s, q.q_e)),
+            "at" => measure_custom(|| g.at(q.q_s).count_edges(), WARMUP_ITERS, TIMED_ITERS),
+            "win" => measure_custom(|| g.window(q.q_s, q.q_e).count_edges(), WARMUP_ITERS, TIMED_ITERS),
+            "win_lim100" => measure_custom(
+                || g.window(q.q_s, q.q_e).edges().iter().take(100).count(),
+                WARMUP_ITERS,
+                TIMED_ITERS,
+            ),
+            "win_mat" => measure_custom(
+                || {
+                    let view = g.window(q.q_s, q.q_e);
+                    let chunks: Vec<Vec<(u64, u64)>> = view
+                        .nodes()
+                        .par_iter()
+                        .fold(Vec::new, |mut acc, n| {
+                            for e in n.out_edges().iter() {
+                                acc.push((
+                                    e.src().id().as_u64().unwrap(),
+                                    e.dst().id().as_u64().unwrap(),
+                                ));
+                            }
+                            acc
+                        })
+                        .collect();
+                    let total: usize = chunks.iter().map(|c| c.len()).sum();
+                    let mut out = Vec::with_capacity(total);
+                    for c in chunks {
+                        out.extend(c);
+                    }
+                    out.len()
+                },
+                WARMUP_ITERS,
+                TIMED_ITERS,
+            ),
+            "hub_1hop" => measure_custom(
+                || {
+                    g.window(q.q_s, q.q_e)
+                        .node(q.seed)
+                        .map(|n| n.out_edges().iter().count())
+                        .unwrap_or(0)
+                },
+                WARMUP_ITERS,
+                TIMED_ITERS,
+            ),
+            "before_any" => measure_custom(|| eval_before_any(&g, q.q_s), WARMUP_ITERS, TIMED_ITERS),
+            "before_all" => measure_custom(|| eval_before_all(&g, q.q_s), WARMUP_ITERS, TIMED_ITERS),
+            "during_any" => measure_custom(|| eval_during_any(&g, q.q_s, q.q_e), WARMUP_ITERS, TIMED_ITERS),
+            "overlaps_any" => measure_custom(|| eval_overlaps_any(&g, q.q_s, q.q_e), WARMUP_ITERS, TIMED_ITERS),
+            "path3_seq" => measure_custom(
+                || eval_seq_path(&g, q.seed, q.q_s, q.q_e, 3, q.p1, q.p2),
+                5,
+                10,
+            ),
+            "path4_seq" => measure_custom(
+                || eval_seq_path(&g, q.seed, q.q_s, q.q_e, 4, q.p1, q.p2),
+                3,
+                7,
+            ),
+            "path3_cont" => measure_custom(
+                || eval_cont_path(&g, q.seed, q.q_s, q.q_e, 3),
+                5,
+                10,
+            ),
             other => panic!("Unsupported op: {}", other),
         };
         assert_eq!(
@@ -236,13 +456,14 @@ fn main() {
             q.name, q.op, cnt, q.expected
         );
         println!(
-            "RUST_RES|{}|{:<16}|matches={:7}|medMs={:8.2}|relIQR={:4.1}%",
-            tag, q.name, cnt, med_ms, rel_iqr
+            "RUST_RES|{}|t={}|{:<18}|matches={:7}|medMs={:8.2}|relIQR={:4.1}%",
+            tag, threads, q.name, cnt, med_ms, rel_iqr
         );
     }
     println!(
-        "RUST_RSS_FINAL|{}|peakRssMB={:.1}",
+        "RUST_RSS_FINAL|{}|t={}|peakRssMB={:.1}",
         tag,
+        threads,
         read_vm_hwm_mb()
     );
 }

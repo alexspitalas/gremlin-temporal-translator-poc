@@ -191,28 +191,52 @@ public class ChronoGraphBenchmark implements BenchmarkTask {
         int edgeCount = 0;
         int refTargetEdge = Math.max(1, routeIntervals.size() / 4);
 
-        for (Map.Entry<String, List<Lifetime.Interval>> entry : routeIntervals.entrySet()) {
-            String key = entry.getKey();
-            String orig = routeOrigins.get(key);
-            String dst = routeDests.get(key);
-            Lifetime lt = Lifetime.from(entry.getValue());
+        String exportDir = System.getenv("EXPORT_CHRONO_DIR");
+        Map<String, Integer> exportAid = exportDir != null ? new HashMap<>(uAirports.size() * 2) : null;
+        java.io.BufferedWriter exportCsv = null;
+        if (exportDir != null) {
+            java.io.File d = new java.io.File(exportDir);
+            d.mkdirs();
+            exportCsv = new java.io.BufferedWriter(new java.io.FileWriter(
+                    new java.io.File(d, "chrono_" + limit + ".csv")), 1 << 20);
+            exportCsv.write("src,dst,start,end\n");
+        }
 
-            Edge eU = uAirports.get(orig).addEdge("flight", uAirports.get(dst));
-            lt.attachTo(eU);
+        try {
+            for (Map.Entry<String, List<Lifetime.Interval>> entry : routeIntervals.entrySet()) {
+                String key = entry.getKey();
+                String orig = routeOrigins.get(key);
+                String dst = routeDests.get(key);
+                Lifetime lt = Lifetime.from(entry.getValue());
 
-            Edge eI = iAirports.get(orig).addEdge("flight", iAirports.get(dst));
-            lt.attachTo(eI);
+                Edge eU = uAirports.get(orig).addEdge("flight", uAirports.get(dst));
+                lt.attachTo(eU);
 
-            ChronoEdge ce = (ChronoEdge) chronoGraph.addEdge(cAirports.get(orig), cAirports.get(dst), "flight");
-            for (int idx = 0; idx < lt.getIntervalCount(); idx++) {
-                ce.addEvent(new TimePeriod(lt.getStartMillis(idx), lt.getEndMillis(idx)));
+                Edge eI = iAirports.get(orig).addEdge("flight", iAirports.get(dst));
+                lt.attachTo(eI);
+
+                ChronoEdge ce = (ChronoEdge) chronoGraph.addEdge(cAirports.get(orig), cAirports.get(dst), "flight");
+                for (int idx = 0; idx < lt.getIntervalCount(); idx++) {
+                    ce.addEvent(new TimePeriod(lt.getStartMillis(idx), lt.getEndMillis(idx)));
+                }
+
+                if (exportCsv != null) {
+                    int uId = exportAid.computeIfAbsent(orig, k -> exportAid.size());
+                    int vId = exportAid.computeIfAbsent(dst, k -> exportAid.size());
+                    long[] raw = lt.getRawIntervals();
+                    for (int j = 0; j < raw.length; j += 2) {
+                        exportCsv.write(uId + "," + vId + "," + raw[j] + "," + raw[j + 1] + "\n");
+                    }
+                }
+
+                if ((edgeCount == refTargetEdge || sampleStart == 0L) && lt.getIntervalCount() > 0) {
+                    sampleStart = lt.getStartMillis(0);
+                    sampleEnd = lt.getEndMillis(0);
+                }
+                edgeCount++;
             }
-
-            if ((edgeCount == refTargetEdge || sampleStart == 0L) && lt.getIntervalCount() > 0) {
-                sampleStart = lt.getStartMillis(0);
-                sampleEnd = lt.getEndMillis(0);
-            }
-            edgeCount++;
+        } finally {
+            if (exportCsv != null) exportCsv.close();
         }
 
         System.out.printf("  Loaded %,d flights consolidated into %,d multi-interval route edges across %,d airports.%n",
@@ -261,6 +285,20 @@ public class ChronoGraphBenchmark implements BenchmarkTask {
                 throw new IllegalStateException(String.format(
                         "Operator parity mismatch at scale %s for %s: CGLoop=%d, CGNat=%d, Direct=%d, Unindexed=%d, CostIdx=%d, RuleIdx=%d",
                         label, op, cLoop, cNat, cDirect, cUnidx, cIdx, cRuleIdx));
+            }
+        }
+        String exportDir = System.getenv("EXPORT_CHRONO_DIR");
+        if (exportDir != null) {
+            long cBef = gUnindexed.E().hasLabel("flight").temporalBefore(refEdgeUnindexed).with(Temporal.ANY).count().next();
+            long cOv = gUnindexed.E().hasLabel("flight").temporalOverlaps(refEdgeUnindexed).with(Temporal.ANY).count().next();
+            try (java.io.PrintWriter pw = new java.io.PrintWriter(new java.io.FileWriter(
+                    new java.io.File(exportDir, "chrono_" + label + "_queries.txt")))) {
+                pw.printf("CG_Before_Ref,before_any,%d,%d,0,0,0,%d%n",
+                        refLifetime.getStartMillis(0), refLifetime.getEndMillis(0), cBef);
+                pw.printf("CG_Overlaps_Ref,overlaps_any,%d,%d,0,0,0,%d%n",
+                        refLifetime.getStartMillis(0), refLifetime.getEndMillis(0), cOv);
+            } catch (Exception ex) {
+                throw new RuntimeException(ex);
             }
         }
     }
