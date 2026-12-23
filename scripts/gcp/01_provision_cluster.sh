@@ -21,6 +21,12 @@ fi
 echo "=== Checking regional vCPU quota in $REGION (project: $PROJECT_ID) ==="
 gcloud compute regions describe "$REGION" --format="table(quotas.metric,quotas.limit,quotas.usage)" \
   | grep -E "METRIC|CPUS|SSD|DISKS_TOTAL_GB" || true
+FREE_CPUS="$(gcloud compute regions describe "$REGION" --format='value(quotas.filter(metric:CPUS).limit,quotas.filter(metric:CPUS).usage)' 2>/dev/null \
+  | awk '{printf "%d", ($1 - $2)}' || echo 999)"
+if [ "$FREE_CPUS" -lt 8 ]; then
+  echo "ERROR: Region $REGION only has $FREE_CPUS free vCPUs (need 8 for 4 x $MACHINE_TYPE). Try another ZONE."
+  exit 1
+fi
 
 echo "=== Creating internal-only firewall rule ($FW_RULE) ==="
 if ! gcloud compute firewall-rules describe "$FW_RULE" >/dev/null 2>&1; then
@@ -57,22 +63,45 @@ EOF
 
 echo "Cluster internal IPs: cass-1=$IP1 cass-2=$IP2 cass-3=$IP3 client=$CLIENT_IP"
 
+SSH_OPTS=(--zone="$ZONE" --quiet --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=20")
+
+echo "=== Waiting for SSH readiness on all 4 VMs ==="
+for node in "${VMS[@]}"; do
+  for i in $(seq 1 30); do
+    if gcloud compute ssh "$node" "${SSH_OPTS[@]}" --command="true" >/dev/null 2>&1; then
+      echo "SSH ready: $node"
+      break
+    fi
+    if [ "$i" -eq 30 ]; then
+      echo "ERROR: SSH timed out on $node"
+      exit 1
+    fi
+    sleep 5
+  done
+done
+
 echo "=== Installing Docker on Cassandra nodes and OpenJDK 17 on client (in parallel) ==="
+PIDS=()
 for node in "${PREFIX}-cass-1" "${PREFIX}-cass-2" "${PREFIX}-cass-3"; do
-  gcloud compute ssh "$node" --zone="$ZONE" --quiet --command="
+  gcloud compute ssh "$node" "${SSH_OPTS[@]}" --command="
     sudo apt-get update -qq && sudo apt-get install -y -qq docker.io >/dev/null
     sudo systemctl enable --now docker
     sudo usermod -aG docker \$USER
     sudo docker pull -q cassandra:4.1
   " &
+  PIDS+=($!)
 done
 
-gcloud compute ssh "${PREFIX}-client" --zone="$ZONE" --quiet --command="
+gcloud compute ssh "${PREFIX}-client" "${SSH_OPTS[@]}" --command="
   sudo apt-get update -qq && sudo apt-get install -y -qq openjdk-17-jdk-headless >/dev/null
   mkdir -p ~/tpop_bench/results
   java -version
 " &
-wait
+PIDS+=($!)
+
+for pid in "${PIDS[@]}"; do
+  wait "$pid"
+done
 
 echo "=== Bootstrapping 3-node Apache Cassandra 4.1 ring (datacenter1, 8 GB heap/node) ==="
 start_cass() {

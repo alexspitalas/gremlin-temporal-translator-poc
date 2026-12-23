@@ -573,14 +573,41 @@ public class JanusGraphPersistentBenchmark {
         }
     }
 
+    private static final String[] JANUSGRAPH_CQL_TABLES = {
+            "janusgraph_ids", "janusgraph_ids_lock_",
+            "edgestore", "edgestore_lock_",
+            "graphindex", "graphindex_lock_",
+            "txlog", "systemlog",
+            "system_properties", "system_properties_lock_"
+    };
+
     private static void dropCqlKeyspaceIfExists(String keyspace) {
         dropCqlKeyspaceOnly(keyspace);
-        // On multi-node rings, bootstrap JanusGraph's internal tables on a single coordinator and await
-        // cluster-wide schema agreement before opening the full multi-host JanusGraph session.
+        // On multi-node rings, pre-create the keyspace and JanusGraph's CQL tables inside a single
+        // CqlSession and wait for cluster-wide schema agreement before opening JanusGraph (zero DDL races
+        // and zero leaked sessions).
         if (CQL_HOSTS.length > 1) {
-            JanusGraph boot = openGraph("cql", null, keyspace, new String[]{CQL_HOSTS[0]});
-            boot.close();
-            waitForSchemaAgreement();
+            com.datastax.oss.driver.api.core.CqlSessionBuilder sb =
+                    com.datastax.oss.driver.api.core.CqlSession.builder().withLocalDatacenter(CQL_DC);
+            for (String h : CQL_HOSTS) {
+                sb.addContactPoint(new java.net.InetSocketAddress(h, CQL_PORT));
+            }
+            try (com.datastax.oss.driver.api.core.CqlSession session = sb.build()) {
+                String repl = CQL_RF > 1
+                        ? "{'class': 'NetworkTopologyStrategy', '" + CQL_DC + "': " + CQL_RF + "}"
+                        : "{'class': 'SimpleStrategy', 'replication_factor': 1}";
+                session.execute("CREATE KEYSPACE IF NOT EXISTS " + keyspace + " WITH replication = " + repl);
+                for (String tbl : JANUSGRAPH_CQL_TABLES) {
+                    session.execute("CREATE TABLE IF NOT EXISTS " + keyspace + "." + tbl
+                            + " (key blob, column1 blob, value blob, PRIMARY KEY (key, column1))");
+                }
+                for (int i = 0; i < 60; i++) {
+                    if (session.checkSchemaAgreement()) break;
+                    Thread.sleep(250L);
+                }
+            } catch (Exception e) {
+                throw new RuntimeException("Failed to bootstrap multi-node CQL keyspace " + keyspace, e);
+            }
         }
     }
 
