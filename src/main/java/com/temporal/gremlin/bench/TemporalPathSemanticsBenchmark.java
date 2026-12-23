@@ -104,6 +104,13 @@ public class TemporalPathSemanticsBenchmark implements BenchmarkTask {
             return;
         }
 
+        if ("deep".equals(filterMode)) {
+            runDeepPathScaling(g, hubId, WARMUP_ITERS, TIMED_ITERS);
+            g.close();
+            graph.close();
+            return;
+        }
+
         String[] modes = "all".equals(filterMode)
                 ? new String[]{"sequential", "pairwise", "continuous"}
                 : new String[]{filterMode};
@@ -191,6 +198,43 @@ public class TemporalPathSemanticsBenchmark implements BenchmarkTask {
             System.out.printf("%-8d %8d %11.2f ms %11.2f ms %11.2f ms %11.2f ms%n",
                     l, c1, s1[timedIters / 2], s2[timedIters / 2], s3[timedIters / 2], s4[timedIters / 2]);
             System.out.flush();
+        }
+    }
+
+    private static void runDeepPathScaling(GraphTraversalSource g, Object hubId, int warmupIters, int timedIters) {
+        final int[] deepDepths = {2, 4, 6, 8, 10};
+        final int limit = 1_000;
+        System.out.println("\n--- Deep Path Scaling (r in {2, 4, 6, 8, 10}, Limit=1,000): Bounding O(r^2) Path Re-scanning ---");
+        System.out.printf("%-12s %6s %8s %12s %12s %12s%n",
+                "Mode", "Depth", "Paths", "Median(ms)", "RelIQR(%)", "ms/hop");
+        System.out.println("-".repeat(68));
+        String[] modes = {"sequential", "pairwise", "continuous"};
+        for (String mode : modes) {
+            for (int depth : deepDepths) {
+                final String m = mode;
+                final int d = depth;
+                LongSupplier op = () -> runPath(g, hubId, m, d, limit);
+
+                long paths = 0;
+                for (int w = 0; w < warmupIters; w++) {
+                    paths = op.getAsLong();
+                    sink = paths;
+                }
+                double[] samples = new double[timedIters];
+                for (int i = 0; i < timedIters; i++) {
+                    long t0 = System.nanoTime();
+                    sink = op.getAsLong();
+                    samples[i] = (System.nanoTime() - t0) / 1_000_000.0;
+                }
+                Arrays.sort(samples);
+                double med = samples[timedIters / 2];
+                double q1 = samples[timedIters / 4];
+                double q3 = samples[(3 * timedIters) / 4];
+                double relIqr = (q3 - q1) / Math.max(med, 1e-6) * 100.0;
+                System.out.printf("DEEP_PATH|mode=%s|depth=%d|paths=%d|medMs=%.2f|relIQR=%.1f%%|msPerHop=%.2f%n",
+                        m, d, paths, med, relIqr, med / d);
+                System.out.flush();
+            }
         }
     }
 

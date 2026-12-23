@@ -3,6 +3,7 @@ package com.temporal.gremlin.bench;
 import org.apache.tinkerpop.gremlin.process.traversal.Temporal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.ExternalTemporalRangeIndexStrategy;
+import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.SampledTemporalCardinalityEstimator;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
 import org.apache.tinkerpop.gremlin.structure.temporal.Lifetime;
@@ -85,43 +86,64 @@ public class JanusGraphLuceneIndexBenchmark {
             defineSchema(jgUnidx, false);
             defineSchema(jgLucene, true);
 
-            // 2. Measure bulk load latency (batch commits of 5,000 edges)
-            double unidxLoadSec = loadGraph(jgUnidx, src, dst, lts);
-            double luceneLoadSec = loadGraph(jgLucene, src, dst, lts);
-            System.out.printf("LOAD|edges=%d|k=%d|unidxSec=%.2f|luceneSec=%.2f|writeOverhead=%.2fx%n",
-                    numEdges, K, unidxLoadSec, luceneLoadSec, luceneLoadSec / Math.max(unidxLoadSec, 1e-6));
+            // 2. Measure bulk load latency (batch commits of 5,000 edges) and populate 64 KB reservoir sample
+            double unidxLoadSec = loadGraph(jgUnidx, src, dst, lts, null);
+            SampledTemporalCardinalityEstimator estimator = new SampledTemporalCardinalityEstimator();
+            double luceneLoadSec = loadGraph(jgLucene, src, dst, lts, estimator);
+            System.out.printf("LOAD|edges=%d|k=%d|unidxSec=%.2f|luceneSec=%.2f|writeOverhead=%.2fx|sampleSize=%d%n",
+                    numEdges, K, unidxLoadSec, luceneLoadSec, luceneLoadSec / Math.max(unidxLoadSec, 1e-6),
+                    estimator.getSampleCount(Edge.class));
 
             // Print traversal explain() once to confirm automatic ExternalTemporalRangeIndexStrategy + Lucene mixed index usage
             Date sampleS = new Date(BASE_MS + YEAR_MS / 2);
             Date sampleE = new Date(BASE_MS + YEAR_MS / 2 + (long) (YEAR_MS * 0.01));
             Lifetime sampleLt = Lifetime.from(sampleS, sampleE);
-            long maxSpanMs = (long) (YEAR_MS * 0.30);
-            ExternalTemporalRangeIndexStrategy extIdxGuarded = ExternalTemporalRangeIndexStrategy.build()
-                    .maxQuerySpanMillis(maxSpanMs).create();
+            final long maxEstHits = 30_000L;
+            ExternalTemporalRangeIndexStrategy extIdxSampled = ExternalTemporalRangeIndexStrategy.build()
+                    .cardinalityEstimator(estimator)
+                    .maxEstimatedHits(maxEstHits)
+                    .create();
             ExternalTemporalRangeIndexStrategy extIdxUnguarded = ExternalTemporalRangeIndexStrategy.build().create();
 
-            GraphTraversalSource gExp = jgLucene.traversal().withStrategies(extIdxGuarded);
+            // Measure pure microsecond overhead of reservoir cardinality estimation
+            List<org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer> probeBounds = Arrays.asList(
+                    new org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer(
+                            Lifetime.START_TIME, org.apache.tinkerpop.gremlin.process.traversal.P.lt(sampleE)),
+                    new org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer(
+                            Lifetime.END_TIME, org.apache.tinkerpop.gremlin.process.traversal.P.gt(sampleS)));
+            for (int w = 0; w < 5_000; w++) {
+                sink = estimator.estimateCandidates(Edge.class, probeBounds);
+            }
+            long estStart = System.nanoTime();
+            for (int i = 0; i < 10_000; i++) {
+                sink = estimator.estimateCandidates(Edge.class, probeBounds);
+            }
+            double estMicros = (System.nanoTime() - estStart) / 10_000.0 / 1_000.0;
+            System.out.printf("ESTIMATOR_OVERHEAD|capacity=%d|avgMicros=%.2f|est1pct=%d%n",
+                    estimator.getCapacity(), estMicros, estimator.estimateCandidates(Edge.class, probeBounds));
+
+            GraphTraversalSource gExp = jgLucene.traversal().withStrategies(extIdxSampled);
             String explainStr = gExp.E()
                     .temporalDuring(sampleLt).with(Temporal.ANY)
                     .count().explain().toString();
             String profileStr = gExp.E()
                     .temporalDuring(sampleLt).with(Temporal.ANY)
                     .count().profile().next().toString();
-            // Confirm broad span (50%) cleanly skips Lucene pushdown under the maxQuerySpanMillis safeguard
-            Lifetime broadSampleLt = Lifetime.from(BASE_MS + YEAR_MS / 4, BASE_MS + (3 * YEAR_MS) / 4);
-            String explainBroadStr = gExp.E()
-                    .temporalDuring(broadSampleLt).with(Temporal.ANY)
+            // Confirm 10% (~50K hits > 30K cutoff) cleanly skips Lucene pushdown under the sampled estimator
+            Lifetime tenPctLt = Lifetime.from(BASE_MS + (long) (YEAR_MS * 0.45), BASE_MS + (long) (YEAR_MS * 0.55));
+            String explainTenPctStr = gExp.E()
+                    .temporalDuring(tenPctLt).with(Temporal.ANY)
                     .count().explain().toString();
             jgLucene.tx().rollback();
-            System.out.println("EXPLAIN 1% (ExternalTemporalRangeIndexStrategy -> Lucene + AllenFilterStep):\n" + explainStr);
+            System.out.println("EXPLAIN 1% (Sampled ExternalTemporalRangeIndexStrategy -> Lucene + AllenFilterStep):\n" + explainStr);
             System.out.println("PROFILE 1% (confirming Lucene temporalBoundsIdx):\n" + profileStr);
-            System.out.println("EXPLAIN 50% (maxQuerySpanMillis safeguard -> CQL scan fallback):\n" + explainBroadStr);
+            System.out.println("EXPLAIN 10% (Sampled estimator >30K hits -> CQL scan fallback):\n" + explainTenPctStr);
             if (!explainStr.contains("JanusGraphStep") || !explainStr.contains(Lifetime.START_TIME)
                     || !profileStr.contains("temporalBoundsIdx")) {
                 throw new IllegalStateException("Expected JanusGraph to fold ExternalTemporalRangeIndexStrategy into temporalBoundsIdx");
             }
-            if (explainBroadStr.contains(Lifetime.START_TIME)) {
-                throw new IllegalStateException("Expected maxQuerySpanMillis safeguard to skip Lucene pushdown at 50% span");
+            if (explainTenPctStr.contains(Lifetime.START_TIME)) {
+                throw new IllegalStateException("Expected sampled estimator to skip Lucene pushdown at 10% selectivity (~50K hits > 30K)");
             }
 
             // Release generator arrays
@@ -129,16 +151,21 @@ public class JanusGraphLuceneIndexBenchmark {
             System.gc();
             Thread.sleep(100L);
 
-            System.out.printf("%-10s | %9s | %12s | %8s | %12s | %8s | %10s | %8s%n",
-                    "Select.", "Matches", "CQL Scan(ms)", "RelIQR", "Guarded(ms)", "RelIQR", "Speedup", "Path");
-            System.out.println("-".repeat(96));
+            System.out.printf("%-10s | %9s | %9s | %12s | %8s | %12s | %8s | %10s | %8s%n",
+                    "Select.", "Matches", "EstHits", "CQL Scan(ms)", "RelIQR", "Sampled(ms)", "RelIQR", "Speedup", "Path");
+            System.out.println("-".repeat(108));
 
             for (double sel : SELECTIVITIES) {
                 long span = (long) (YEAR_MS * sel);
                 long qS = BASE_MS + (YEAR_MS - span) / 2;
                 long qE = qS + span;
                 Lifetime qLt = Lifetime.from(qS, qE);
-                String path = span <= maxSpanMs ? "LUCENE" : "SCAN";
+                long estHits = estimator.estimateCandidates(Edge.class, Arrays.asList(
+                        new org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer(
+                                Lifetime.START_TIME, org.apache.tinkerpop.gremlin.process.traversal.P.lt(new Date(qE))),
+                        new org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer(
+                                Lifetime.END_TIME, org.apache.tinkerpop.gremlin.process.traversal.P.gt(new Date(qS)))));
+                String path = estHits <= maxEstHits ? "LUCENE" : "SCAN";
 
                 LongSupplier unidxOp = () -> {
                     GraphTraversalSource g = jgUnidx.traversal();
@@ -148,12 +175,9 @@ public class JanusGraphLuceneIndexBenchmark {
                         jgUnidx.tx().rollback();
                     }
                 };
-                LongSupplier luceneGuardedOp = () -> {
-                    GraphTraversalSource g = jgLucene.traversal().withStrategies(extIdxGuarded);
+                LongSupplier luceneSampledOp = () -> {
+                    GraphTraversalSource g = jgLucene.traversal().withStrategies(extIdxSampled);
                     try {
-                        // Automated Section IV-F pushdown with maxQuerySpanMillis safeguard:
-                        // narrow spans fold (startTime < qE && endTime > qS) into Lucene;
-                        // broad spans (>30% timeline) bypass Lucene to avoid deep-pagination cliffs.
                         return g.E()
                                 .temporalDuring(qLt).with(Temporal.ANY)
                                 .count().next();
@@ -164,7 +188,7 @@ public class JanusGraphLuceneIndexBenchmark {
 
                 // Strict 100% match-count parity assertion before timing
                 long cUnidx = unidxOp.getAsLong();
-                long cLucene = luceneGuardedOp.getAsLong();
+                long cLucene = luceneSampledOp.getAsLong();
                 if (cUnidx != cLucene) {
                     throw new IllegalStateException(String.format(
                             "LUCENE PARITY MISMATCH at sel=%.2f%%: unidx=%d vs lucene=%d",
@@ -172,13 +196,13 @@ public class JanusGraphLuceneIndexBenchmark {
                 }
 
                 double[] sUnidx = measureMedianAndRelIqr(unidxOp, WARMUP_ITERS, TIMED_ITERS);
-                double[] sLucene = measureMedianAndRelIqr(luceneGuardedOp, WARMUP_ITERS, TIMED_ITERS);
-                System.out.printf("JG_LUCENE|sel=%.2f%%|matches=%d|unidxMs=%.2f|unidxIQR=%.1f%%|guardedMs=%.2f|guardedIQR=%.1f%%|speedup=%.2fx|path=%s%n",
-                        sel * 100.0, cUnidx, sUnidx[0], sUnidx[1], sLucene[0], sLucene[1],
+                double[] sLucene = measureMedianAndRelIqr(luceneSampledOp, WARMUP_ITERS, TIMED_ITERS);
+                System.out.printf("JG_LUCENE|sel=%.2f%%|matches=%d|estHits=%d|unidxMs=%.2f|unidxIQR=%.1f%%|sampledMs=%.2f|sampledIQR=%.1f%%|speedup=%.2fx|path=%s%n",
+                        sel * 100.0, cUnidx, estHits, sUnidx[0], sUnidx[1], sLucene[0], sLucene[1],
                         sUnidx[0] / Math.max(sLucene[0], 0.001), path);
 
-                // Also measure unguarded Lucene on broad spans (>=50%) to quantify the deep-pagination cliff avoided
-                if (span > maxSpanMs) {
+                // Also measure unguarded Lucene on high-cardinality tiers (>=10%) to quantify avoided cliffs
+                if (estHits > maxEstHits) {
                     LongSupplier unguardedOp = () -> {
                         GraphTraversalSource g = jgLucene.traversal().withStrategies(extIdxUnguarded);
                         try {
@@ -202,6 +226,120 @@ public class JanusGraphLuceneIndexBenchmark {
             try { JanusGraphFactory.drop(jgLucene); } catch (Exception ignored) { jgLucene.close(); }
             deleteDir(luceneDir);
         }
+
+        // Part 2: Skewed-Burst Control (40% of edges inside a 1% time window)
+        runSkewedBurstControl(numEdges);
+    }
+
+    private static void runSkewedBurstControl(int numEdges) throws Exception {
+        System.out.println("\n========================================================================================================");
+        System.out.printf("  SKEWED-BURST CONTROL (%,d edges: 40%% concentrated in a 1%% time window, 60%% uniform)%n", numEdges);
+        System.out.println("========================================================================================================");
+
+        long burstWindowSpan = (long) (YEAR_MS * 0.01);
+        long burstWindowStart = BASE_MS + YEAR_MS / 2;
+        int burstCount = (int) (numEdges * 0.40);
+
+        Random rnd = new Random(99L);
+        int[] src = new int[numEdges];
+        int[] dst = new int[numEdges];
+        Lifetime[] lts = new Lifetime[numEdges];
+        for (int i = 0; i < numEdges; i++) {
+            int u = i % NUM_VERTICES;
+            src[i] = u;
+            dst[i] = (u + 1 + (i / NUM_VERTICES)) % NUM_VERTICES;
+            long edgeStart = (i < burstCount)
+                    ? burstWindowStart + (long) (rnd.nextDouble() * (burstWindowSpan - BURST_SPAN))
+                    : BASE_MS + (long) (rnd.nextDouble() * (YEAR_MS - BURST_SPAN));
+            List<Lifetime.Interval> ivs = new ArrayList<>(K);
+            for (int j = 0; j < K; j++) {
+                long s = edgeStart + j * 1_200_000L;
+                ivs.add(new Lifetime.Interval(new Date(s), new Date(s + 600_000L)));
+            }
+            lts[i] = Lifetime.from(ivs);
+        }
+
+        String ksSkew = "tpop_jg_skew_" + numEdges;
+        File luceneDir = new File("/tmp/tpop_jg_skew_idx_" + numEdges);
+        deleteDir(luceneDir);
+        dropCqlKeyspaceIfExists(ksSkew);
+
+        JanusGraph jgSkew = openCqlGraph(ksSkew, luceneDir);
+        try {
+            defineSchema(jgSkew, true);
+            SampledTemporalCardinalityEstimator estimator = new SampledTemporalCardinalityEstimator();
+            double loadSec = loadGraph(jgSkew, src, dst, lts, estimator);
+            System.out.printf("SKEW_LOAD|edges=%d|loadSec=%.2f|sampleSize=%d%n", numEdges, loadSec, estimator.getSampleCount(Edge.class));
+            src = null; dst = null; lts = null;
+            System.gc();
+            Thread.sleep(100L);
+
+            ExternalTemporalRangeIndexStrategy sampledGuard = ExternalTemporalRangeIndexStrategy.build()
+                    .cardinalityEstimator(estimator)
+                    .maxEstimatedHits(30_000L)
+                    .create();
+            ExternalTemporalRangeIndexStrategy staticSpanGuard = ExternalTemporalRangeIndexStrategy.build()
+                    .maxQuerySpanMillis((long) (YEAR_MS * 0.05)) // generous 5% duration guard — fooled by 1% burst!
+                    .create();
+
+            Lifetime quiet1Pct = Lifetime.from(BASE_MS + (long) (YEAR_MS * 0.10),
+                    BASE_MS + (long) (YEAR_MS * 0.10) + burstWindowSpan);
+            Lifetime skewedBurst1Pct = Lifetime.from(burstWindowStart, burstWindowStart + burstWindowSpan);
+
+            evalSkewQuery(jgSkew, "Quiet_1pct_Span", quiet1Pct, estimator, sampledGuard, staticSpanGuard);
+            evalSkewQuery(jgSkew, "Skewed_1pct_Burst_40pct_Edges", skewedBurst1Pct, estimator, sampledGuard, staticSpanGuard);
+        } finally {
+            try { JanusGraphFactory.drop(jgSkew); } catch (Exception ignored) { jgSkew.close(); }
+            deleteDir(luceneDir);
+        }
+    }
+
+    private static void evalSkewQuery(JanusGraph jg, String label, Lifetime qLt,
+                                      SampledTemporalCardinalityEstimator estimator,
+                                      ExternalTemporalRangeIndexStrategy sampledGuard,
+                                      ExternalTemporalRangeIndexStrategy staticSpanGuard) {
+        long estHits = estimator.estimateCandidates(Edge.class, Arrays.asList(
+                new org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer(
+                        Lifetime.START_TIME, org.apache.tinkerpop.gremlin.process.traversal.P.lt(new Date(qLt.getEndMillis(0)))),
+                new org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer(
+                        Lifetime.END_TIME, org.apache.tinkerpop.gremlin.process.traversal.P.gt(new Date(qLt.getStartMillis(0))))));
+
+        LongSupplier scanOp = () -> {
+            try {
+                return jg.traversal().E().temporalDuring(qLt).with(Temporal.ANY).count().next();
+            } finally {
+                jg.tx().rollback();
+            }
+        };
+        LongSupplier sampledOp = () -> {
+            try {
+                return jg.traversal().withStrategies(sampledGuard).E().temporalDuring(qLt).with(Temporal.ANY).count().next();
+            } finally {
+                jg.tx().rollback();
+            }
+        };
+        LongSupplier staticOp = () -> {
+            try {
+                return jg.traversal().withStrategies(staticSpanGuard).E().temporalDuring(qLt).with(Temporal.ANY).count().next();
+            } finally {
+                jg.tx().rollback();
+            }
+        };
+
+        long cScan = scanOp.getAsLong();
+        long cSampled = sampledOp.getAsLong();
+        long cStatic = staticOp.getAsLong();
+        if (cScan != cSampled || cScan != cStatic) {
+            throw new IllegalStateException("Skew parity mismatch on " + label + ": " + cScan + "/" + cSampled + "/" + cStatic);
+        }
+        String sampledPath = estHits <= 30_000L ? "LUCENE" : "SCAN";
+        double[] sScan = measureMedianAndRelIqr(scanOp, 5, 11);
+        double[] sSampled = measureMedianAndRelIqr(sampledOp, 5, 11);
+        double[] sStatic = measureMedianAndRelIqr(staticOp, 2, 5);
+        System.out.printf("JG_SKEW|query=%s|matches=%d|estHits=%d|scanMs=%.2f|sampledMs=%.2f(%s)|staticSpan5pctMs=%.2f|sampledVsStatic=%.2fx%n",
+                label, cScan, estHits, sScan[0], sSampled[0], sampledPath, sStatic[0],
+                sStatic[0] / Math.max(sSampled[0], 0.001));
+        System.out.flush();
     }
 
     private static void defineSchema(JanusGraph jg, boolean withLuceneIndex) {
@@ -220,7 +358,8 @@ public class JanusGraphLuceneIndexBenchmark {
         mgmt.commit();
     }
 
-    private static double loadGraph(JanusGraph jg, int[] src, int[] dst, Lifetime[] lts) {
+    private static double loadGraph(JanusGraph jg, int[] src, int[] dst, Lifetime[] lts,
+                                    SampledTemporalCardinalityEstimator estimator) {
         long t0 = System.nanoTime();
         Object[] vids = new Object[NUM_VERTICES];
         for (int i = 0; i < NUM_VERTICES; i++) {
@@ -235,6 +374,9 @@ public class JanusGraphLuceneIndexBenchmark {
             Vertex v = jg.vertices(vids[dst[i]]).next();
             Edge e = u.addEdge("event", v);
             lts[i].attachTo(e);
+            if (estimator != null) {
+                estimator.observe(Edge.class, lts[i]);
+            }
             if (++batch % 5_000 == 0) {
                 jg.tx().commit();
             }
