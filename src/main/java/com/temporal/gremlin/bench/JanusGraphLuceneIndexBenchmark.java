@@ -37,14 +37,56 @@ public class JanusGraphLuceneIndexBenchmark {
     private static final long BURST_SPAN  = 3_600_000L;         // 1-hour burst holding k=3 intervals
 
     private static final double[] SELECTIVITIES = {0.001, 0.01, 0.05, 0.10, 0.25, 0.50, 0.75};
-    private static final int WARMUP_ITERS = 20;
-    private static final int TIMED_ITERS  = 15;
+    private static int WARMUP_ITERS = 20;
+    private static int TIMED_ITERS  = 15;
+    private static String[] CQL_HOSTS = new String[]{"127.0.0.1"};
+    private static int CQL_PORT = 9042;
+    private static int CQL_RF = 1;
+    private static String CQL_DC = "datacenter1";
+    private static String CQL_READ_CL = null;
+    private static String CQL_WRITE_CL = null;
+    private static long MAX_EST_HITS = 30_000L;
     private static volatile long sink;
 
     public static void main(String[] args) throws Exception {
         TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-        int numEdges = args.length > 0 ? Integer.parseInt(args[0]) : NUM_EDGES;
-        run(numEdges);
+        int numEdges = NUM_EDGES;
+        for (int i = 0; i < args.length; i++) {
+            if ("--hosts".equals(args[i]) && i + 1 < args.length) {
+                CQL_HOSTS = Arrays.stream(args[++i].split(",")).map(String::trim).filter(s -> !s.isEmpty()).toArray(String[]::new);
+            } else if ("--port".equals(args[i]) && i + 1 < args.length) {
+                CQL_PORT = Integer.parseInt(args[++i]);
+            } else if ("--rf".equals(args[i]) && i + 1 < args.length) {
+                CQL_RF = Integer.parseInt(args[++i]);
+            } else if ("--dc".equals(args[i]) && i + 1 < args.length) {
+                CQL_DC = args[++i];
+            } else if ("--read-cl".equals(args[i]) && i + 1 < args.length) {
+                CQL_READ_CL = args[++i];
+            } else if ("--write-cl".equals(args[i]) && i + 1 < args.length) {
+                CQL_WRITE_CL = args[++i];
+            } else if ("--warmup".equals(args[i]) && i + 1 < args.length) {
+                WARMUP_ITERS = Integer.parseInt(args[++i]);
+            } else if ("--runs".equals(args[i]) && i + 1 < args.length) {
+                TIMED_ITERS = Integer.parseInt(args[++i]);
+            } else if ("--max-est-hits".equals(args[i]) && i + 1 < args.length) {
+                MAX_EST_HITS = Long.parseLong(args[++i]);
+            } else if ("--edges".equals(args[i]) && i + 1 < args.length) {
+                numEdges = Integer.parseInt(args[++i]);
+            } else if (!args[i].startsWith("--")) {
+                numEdges = Integer.parseInt(args[i]);
+            }
+        }
+        if (CQL_READ_CL == null) CQL_READ_CL = CQL_RF > 1 ? "LOCAL_QUORUM" : "ONE";
+        if (CQL_WRITE_CL == null) CQL_WRITE_CL = CQL_RF > 1 ? "LOCAL_QUORUM" : "ONE";
+        System.out.printf("CQL Cluster: hosts=%s port=%d dc=%s rf=%d readCL=%s writeCL=%s maxEstHits=%d warmup=%d runs=%d%n",
+                Arrays.toString(CQL_HOSTS), CQL_PORT, CQL_DC, CQL_RF, CQL_READ_CL, CQL_WRITE_CL, MAX_EST_HITS, WARMUP_ITERS, TIMED_ITERS);
+        try {
+            run(numEdges);
+            System.exit(0);
+        } catch (Throwable t) {
+            t.printStackTrace();
+            System.exit(1);
+        }
     }
 
     private static void run(int numEdges) throws Exception {
@@ -75,8 +117,8 @@ public class JanusGraphLuceneIndexBenchmark {
         String ksLucene = "tpop_jg_lucene_" + numEdges;
         File luceneDir = new File("/tmp/tpop_jg_lucene_idx_" + numEdges);
         deleteDir(luceneDir);
-        dropCqlKeyspaceIfExists(ksUnidx);
-        dropCqlKeyspaceIfExists(ksLucene);
+        dropCqlKeyspaceIfExists(ksUnidx, null);
+        dropCqlKeyspaceIfExists(ksLucene, luceneDir);
 
         JanusGraph jgUnidx = openCqlGraph(ksUnidx, null);
         JanusGraph jgLucene = openCqlGraph(ksLucene, luceneDir);
@@ -98,7 +140,7 @@ public class JanusGraphLuceneIndexBenchmark {
             Date sampleS = new Date(BASE_MS + YEAR_MS / 2);
             Date sampleE = new Date(BASE_MS + YEAR_MS / 2 + (long) (YEAR_MS * 0.01));
             Lifetime sampleLt = Lifetime.from(sampleS, sampleE);
-            final long maxEstHits = 30_000L;
+            final long maxEstHits = MAX_EST_HITS;
             ExternalTemporalRangeIndexStrategy extIdxSampled = ExternalTemporalRangeIndexStrategy.build()
                     .cardinalityEstimator(estimator)
                     .maxEstimatedHits(maxEstHits)
@@ -142,8 +184,8 @@ public class JanusGraphLuceneIndexBenchmark {
                     || !profileStr.contains("temporalBoundsIdx")) {
                 throw new IllegalStateException("Expected JanusGraph to fold ExternalTemporalRangeIndexStrategy into temporalBoundsIdx");
             }
-            if (explainTenPctStr.contains(Lifetime.START_TIME)) {
-                throw new IllegalStateException("Expected sampled estimator to skip Lucene pushdown at 10% selectivity (~50K hits > 30K)");
+            if (explainTenPctStr.contains(Lifetime.START_TIME) && (long) (numEdges * 0.10) > maxEstHits * 1.2) {
+                throw new IllegalStateException("Expected sampled estimator to skip Lucene pushdown at 10% selectivity");
             }
 
             // Release generator arrays
@@ -222,8 +264,10 @@ public class JanusGraphLuceneIndexBenchmark {
                 System.out.flush();
             }
         } finally {
-            try { JanusGraphFactory.drop(jgUnidx); } catch (Exception ignored) { jgUnidx.close(); }
-            try { JanusGraphFactory.drop(jgLucene); } catch (Exception ignored) { jgLucene.close(); }
+            try { jgUnidx.close(); } catch (Exception ignored) {}
+            try { jgLucene.close(); } catch (Exception ignored) {}
+            dropCqlKeyspaceOnly(ksUnidx);
+            dropCqlKeyspaceOnly(ksLucene);
             deleteDir(luceneDir);
         }
 
@@ -262,7 +306,7 @@ public class JanusGraphLuceneIndexBenchmark {
         String ksSkew = "tpop_jg_skew_" + numEdges;
         File luceneDir = new File("/tmp/tpop_jg_skew_idx_" + numEdges);
         deleteDir(luceneDir);
-        dropCqlKeyspaceIfExists(ksSkew);
+        dropCqlKeyspaceIfExists(ksSkew, luceneDir);
 
         JanusGraph jgSkew = openCqlGraph(ksSkew, luceneDir);
         try {
@@ -276,7 +320,7 @@ public class JanusGraphLuceneIndexBenchmark {
 
             ExternalTemporalRangeIndexStrategy sampledGuard = ExternalTemporalRangeIndexStrategy.build()
                     .cardinalityEstimator(estimator)
-                    .maxEstimatedHits(30_000L)
+                    .maxEstimatedHits(MAX_EST_HITS)
                     .create();
             ExternalTemporalRangeIndexStrategy staticSpanGuard = ExternalTemporalRangeIndexStrategy.build()
                     .maxQuerySpanMillis((long) (YEAR_MS * 0.05)) // generous 5% duration guard — fooled by 1% burst!
@@ -289,7 +333,8 @@ public class JanusGraphLuceneIndexBenchmark {
             evalSkewQuery(jgSkew, "Quiet_1pct_Span", quiet1Pct, estimator, sampledGuard, staticSpanGuard);
             evalSkewQuery(jgSkew, "Skewed_1pct_Burst_40pct_Edges", skewedBurst1Pct, estimator, sampledGuard, staticSpanGuard);
         } finally {
-            try { JanusGraphFactory.drop(jgSkew); } catch (Exception ignored) { jgSkew.close(); }
+            try { jgSkew.close(); } catch (Exception ignored) {}
+            dropCqlKeyspaceOnly(ksSkew);
             deleteDir(luceneDir);
         }
     }
@@ -332,7 +377,7 @@ public class JanusGraphLuceneIndexBenchmark {
         if (cScan != cSampled || cScan != cStatic) {
             throw new IllegalStateException("Skew parity mismatch on " + label + ": " + cScan + "/" + cSampled + "/" + cStatic);
         }
-        String sampledPath = estHits <= 30_000L ? "LUCENE" : "SCAN";
+        String sampledPath = estHits <= MAX_EST_HITS ? "LUCENE" : "SCAN";
         double[] sScan = measureMedianAndRelIqr(scanOp, 5, 11);
         double[] sSampled = measureMedianAndRelIqr(sampledOp, 5, 11);
         double[] sStatic = measureMedianAndRelIqr(staticOp, 2, 5);
@@ -386,28 +431,91 @@ public class JanusGraphLuceneIndexBenchmark {
     }
 
     private static JanusGraph openCqlGraph(String keyspace, File luceneDir) {
+        return openCqlGraph(keyspace, luceneDir, CQL_HOSTS);
+    }
+
+    private static JanusGraph openCqlGraph(String keyspace, File luceneDir, String[] hosts) {
         JanusGraphFactory.Builder b = JanusGraphFactory.build()
                 .set("storage.backend", "cql")
-                .set("storage.hostname", "127.0.0.1")
-                .set("storage.port", 9042)
+                .set("storage.hostname", hosts)
+                .set("storage.port", CQL_PORT)
+                .set("storage.cql.local-datacenter", CQL_DC)
                 .set("storage.cql.keyspace", keyspace)
-                .set("storage.cql.read-consistency-level", "ONE")
-                .set("storage.cql.write-consistency-level", "ONE")
+                .set("storage.cql.read-consistency-level", CQL_READ_CL)
+                .set("storage.cql.write-consistency-level", CQL_WRITE_CL)
+                .set("storage.cql.net.connection-timeout", "30000 ms")
+                .set("storage.cql.read-timeout", "60000 ms")
                 .set("cache.db-cache", true)
                 .set("cache.db-cache-size", 0.25);
+        if (CQL_RF > 1) {
+            b.set("storage.cql.replication-strategy-class", "NetworkTopologyStrategy")
+             .set("storage.cql.replication-strategy-options", new String[]{CQL_DC, String.valueOf(CQL_RF)});
+        } else {
+            b.set("storage.cql.replication-factor", CQL_RF);
+        }
         if (luceneDir != null) {
             luceneDir.mkdirs();
             b.set("index.search.backend", "lucene")
              .set("index.search.directory", luceneDir.getAbsolutePath());
         }
-        return b.open();
+        for (int attempt = 1; attempt <= 12; attempt++) {
+            try {
+                return b.open();
+            } catch (RuntimeException ex) {
+                Throwable cur = ex;
+                boolean schemaRace = false;
+                while (cur != null) {
+                    if (cur.getMessage() != null && cur.getMessage().contains("does not exist")) {
+                        schemaRace = true;
+                        break;
+                    }
+                    cur = cur.getCause();
+                }
+                if (!schemaRace || attempt == 12) {
+                    throw ex;
+                }
+                waitForSchemaAgreement();
+                try { Thread.sleep(500L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            }
+        }
+        throw new IllegalStateException("Unreachable");
     }
 
-    private static void dropCqlKeyspaceIfExists(String keyspace) {
-        try {
-            JanusGraph tmp = openCqlGraph(keyspace, null);
-            JanusGraphFactory.drop(tmp);
+    private static void waitForSchemaAgreement() {
+        com.datastax.oss.driver.api.core.CqlSessionBuilder sb =
+                com.datastax.oss.driver.api.core.CqlSession.builder().withLocalDatacenter(CQL_DC);
+        for (String h : CQL_HOSTS) {
+            sb.addContactPoint(new java.net.InetSocketAddress(h, CQL_PORT));
+        }
+        try (com.datastax.oss.driver.api.core.CqlSession session = sb.build()) {
+            for (int i = 0; i < 60; i++) {
+                if (session.checkSchemaAgreement()) return;
+                Thread.sleep(250L);
+            }
         } catch (Exception ignored) {
+        }
+    }
+
+    private static void dropCqlKeyspaceOnly(String keyspace) {
+        com.datastax.oss.driver.api.core.CqlSessionBuilder sb =
+                com.datastax.oss.driver.api.core.CqlSession.builder().withLocalDatacenter(CQL_DC);
+        sb.addContactPoint(new java.net.InetSocketAddress(CQL_HOSTS[0], CQL_PORT));
+        try (com.datastax.oss.driver.api.core.CqlSession session = sb.build()) {
+            session.execute("DROP KEYSPACE IF EXISTS " + keyspace);
+            for (int i = 0; i < 60; i++) {
+                if (session.checkSchemaAgreement()) break;
+                Thread.sleep(250L);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void dropCqlKeyspaceIfExists(String keyspace, File luceneDir) {
+        dropCqlKeyspaceOnly(keyspace);
+        if (CQL_HOSTS.length > 1) {
+            JanusGraph boot = openCqlGraph(keyspace, luceneDir, new String[]{CQL_HOSTS[0]});
+            boot.close();
+            waitForSchemaAgreement();
         }
     }
 

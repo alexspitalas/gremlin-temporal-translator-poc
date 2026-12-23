@@ -44,8 +44,15 @@ public class JanusGraphPersistentBenchmark {
 
     private static final String CSV_PATH = "datasets/flightlist_20190101_20190131.csv";
     private static final DateTimeFormatter CSV_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ssXXX");
-    private static final int WARMUP_ITERS = 20;
-    private static final int TIMED_ITERS  = 15;
+    private static int WARMUP_ITERS = 20;
+    private static int TIMED_ITERS  = 15;
+    private static String[] CQL_HOSTS = new String[]{"127.0.0.1"};
+    private static int CQL_PORT = 9042;
+    private static int CQL_RF = 1;
+    private static String CQL_DC = "datacenter1";
+    private static String CQL_READ_CL = null;
+    private static String CQL_WRITE_CL = null;
+    private static boolean DB_CACHE = true;
     private static volatile long sink;
 
     public static void main(String[] args) throws Exception {
@@ -53,32 +60,72 @@ public class JanusGraphPersistentBenchmark {
         String dbBaseDir = "/tmp/tpop_janusgraph_bench";
         int[] limits = new int[]{50_000, 100_000};
         boolean explainQueries = false;
+        boolean skipIntegrity = false;
+        boolean compareUnbatchedTbfs = false;
 
         List<String> pos = new ArrayList<>();
         for (int i = 0; i < args.length; i++) {
             if ("--backend".equals(args[i]) && i + 1 < args.length) {
                 backend = args[++i].toLowerCase();
+            } else if ("--hosts".equals(args[i]) && i + 1 < args.length) {
+                CQL_HOSTS = Arrays.stream(args[++i].split(",")).map(String::trim).filter(s -> !s.isEmpty()).toArray(String[]::new);
+            } else if ("--port".equals(args[i]) && i + 1 < args.length) {
+                CQL_PORT = Integer.parseInt(args[++i]);
+            } else if ("--rf".equals(args[i]) && i + 1 < args.length) {
+                CQL_RF = Integer.parseInt(args[++i]);
+            } else if ("--dc".equals(args[i]) && i + 1 < args.length) {
+                CQL_DC = args[++i];
+            } else if ("--read-cl".equals(args[i]) && i + 1 < args.length) {
+                CQL_READ_CL = args[++i];
+            } else if ("--write-cl".equals(args[i]) && i + 1 < args.length) {
+                CQL_WRITE_CL = args[++i];
+            } else if ("--db-cache".equals(args[i]) && i + 1 < args.length) {
+                DB_CACHE = Boolean.parseBoolean(args[++i]);
+            } else if ("--warmup".equals(args[i]) && i + 1 < args.length) {
+                WARMUP_ITERS = Integer.parseInt(args[++i]);
+            } else if ("--runs".equals(args[i]) && i + 1 < args.length) {
+                TIMED_ITERS = Integer.parseInt(args[++i]);
             } else if ("--explain".equals(args[i])) {
                 explainQueries = true;
+            } else if ("--skip-integrity".equals(args[i])) {
+                skipIntegrity = true;
+            } else if ("--compare-unbatched-tbfs".equals(args[i])) {
+                compareUnbatchedTbfs = true;
             } else {
                 pos.add(args[i]);
             }
         }
         if (pos.size() >= 1) dbBaseDir = pos.get(0);
-        if (pos.size() >= 2) limits = new int[]{Integer.parseInt(pos.get(1))};
+        if (pos.size() >= 2) {
+            limits = Arrays.stream(pos.get(1).split(",")).mapToInt(s -> Integer.parseInt(s.trim())).toArray();
+        }
+        if (CQL_READ_CL == null) CQL_READ_CL = CQL_RF > 1 ? "LOCAL_QUORUM" : "ONE";
+        if (CQL_WRITE_CL == null) CQL_WRITE_CL = CQL_RF > 1 ? "LOCAL_QUORUM" : "ONE";
 
         System.out.println("=====================================================================================================");
         System.out.printf("  EXPERIMENT 3: UNMODIFIED JANUSGRAPH (%s) PERSISTENT BACKEND VALIDATION & BENCHMARK%n",
                 backend.toUpperCase());
+        if ("cql".equals(backend)) {
+            System.out.printf("  CQL Cluster: hosts=%s port=%d dc=%s rf=%d readCL=%s writeCL=%s dbCache=%s warmup=%d runs=%d%n",
+                    Arrays.toString(CQL_HOSTS), CQL_PORT, CQL_DC, CQL_RF, CQL_READ_CL, CQL_WRITE_CL, DB_CACHE, WARMUP_ITERS, TIMED_ITERS);
+        }
         System.out.println("=====================================================================================================");
 
-        // Part A1: Persistent mutation, multi-interval coalescing, and DropMode integrity test across reopen
-        verifyPersistentMutationsAndIntegrity(backend, new File(dbBaseDir, "integrity_db"), "tpop_integrity");
+        try {
+            // Part A1: Persistent mutation, multi-interval coalescing, and DropMode integrity test across reopen
+            if (!skipIntegrity) {
+                verifyPersistentMutationsAndIntegrity(backend, new File(dbBaseDir, "integrity_db"), "tpop_integrity");
+            }
 
-        // Part A2 & B: OpenSky parity + latency benchmarks
-        for (int flightLimit : limits) {
-            runOpenSkyComparison(backend, flightLimit, new File(dbBaseDir, "opensky_" + flightLimit),
-                    "tpop_opensky_" + flightLimit, explainQueries);
+            // Part A2 & B: OpenSky parity + latency benchmarks
+            for (int flightLimit : limits) {
+                runOpenSkyComparison(backend, flightLimit, new File(dbBaseDir, "opensky_" + flightLimit),
+                        "tpop_opensky_" + flightLimit, explainQueries, compareUnbatchedTbfs);
+            }
+            System.exit(0);
+        } catch (Throwable t) {
+            t.printStackTrace();
+            System.exit(1);
         }
     }
 
@@ -166,16 +213,17 @@ public class JanusGraphPersistentBenchmark {
             }
             System.out.printf("[Integrity PASS] Persistent JanusGraph (%s) passed multi-interval persistence, reopen, atTime, and DropMode.SOFT/HARD cascading checks!%n", backend);
         } finally {
+            jg.close();
             if ("cql".equals(backend)) {
-                try { JanusGraphFactory.drop(jg); } catch (Exception ignored) { jg.close(); }
+                dropCqlKeyspaceOnly(keyspace);
             } else {
-                jg.close();
                 deleteDir(dbDir);
             }
         }
     }
 
-    private static void runOpenSkyComparison(String backend, int flightLimit, File dbDir, String keyspace, boolean explainQueries) throws Exception {
+    private static void runOpenSkyComparison(String backend, int flightLimit, File dbDir, String keyspace,
+                                             boolean explainQueries, boolean compareUnbatchedTbfs) throws Exception {
         if ("berkeleyje".equals(backend)) {
             deleteDir(dbDir);
             dbDir.mkdirs();
@@ -249,22 +297,33 @@ public class JanusGraphPersistentBenchmark {
         mgmt.buildIndex("byCode", Vertex.class).addKey(codeKey).buildCompositeIndex();
         mgmt.commit();
 
-        Map<String, Vertex> jAirports = new HashMap<>();
+        Map<String, Object> jAirportIds = new HashMap<>();
+        int vBatch = 0;
         for (String code : airportCodes) {
-            jAirports.put(code, jg.addVertex(T.label, "Airport", "code", code));
-        }
-        int batch = 0;
-        for (Map.Entry<String, List<Lifetime.Interval>> en : routes.entrySet()) {
-            Edge e = jAirports.get(rO.get(en.getKey())).addEdge("flight", jAirports.get(rD.get(en.getKey())));
-            Lifetime.from(en.getValue()).attachTo(e);
-            if (++batch % 5000 == 0) {
+            Vertex v = jg.addVertex(T.label, "Airport", "code", code);
+            jAirportIds.put(code, v.id());
+            if (++vBatch % 2000 == 0) {
                 jg.tx().commit();
-                // Re-fetch vertices in new tx lazily via map update
-                jAirports.clear();
-                jg.traversal().V().hasLabel("Airport").forEachRemaining(v -> jAirports.put(v.value("code").toString(), v));
             }
         }
         jg.tx().commit();
+
+        Map<String, Vertex> txVertCache = new HashMap<>();
+        int batch = 0;
+        for (Map.Entry<String, List<Lifetime.Interval>> en : routes.entrySet()) {
+            String oCode = rO.get(en.getKey());
+            String dCode = rD.get(en.getKey());
+            Vertex u = txVertCache.computeIfAbsent(oCode, c -> jg.vertices(jAirportIds.get(c)).next());
+            Vertex v = txVertCache.computeIfAbsent(dCode, c -> jg.vertices(jAirportIds.get(c)).next());
+            Edge e = u.addEdge("flight", v);
+            Lifetime.from(en.getValue()).attachTo(e);
+            if (++batch % 5000 == 0) {
+                jg.tx().commit();
+                txVertCache.clear();
+            }
+        }
+        jg.tx().commit();
+        txVertCache.clear();
         double jgLoadMs = (System.nanoTime() - j0) / 1_000_000.0;
 
         System.out.printf("%n--- Scale: %,d flights -> %,d routes across %,d airports (Load: TinkerGraph=%.1f ms, JanusGraph=%.1f ms) ---%n",
@@ -395,60 +454,154 @@ public class JanusGraphPersistentBenchmark {
                         jgStat[0] / Math.max(tgStat[0], 0.001));
                 System.out.flush();
             }
+
+            if (compareUnbatchedTbfs) {
+                System.setProperty("tinkerpop.tbfs.batched", "false");
+                try {
+                    // Verify exact per-airport timestamp parity for unbatched tBFS
+                    Map<Vertex, Long> jBfsUnb = gj.V().has("Airport", "code", hubCode).tbfs(TemporalPathTarget.EARLIEST_ARRIVAL, t0Ms).next();
+                    jg.tx().rollback();
+                    Map<String, Long> unbByCode = new HashMap<>();
+                    jBfsUnb.forEach((v, ts) -> unbByCode.put(v.value("code").toString(), ts));
+                    if (!tByCode.equals(unbByCode)) {
+                        throw new IllegalStateException("Unbatched tBFS timestamp mismatch!");
+                    }
+                    int unbWarm = Math.min(3, WARMUP_ITERS);
+                    int unbRuns = Math.min(5, TIMED_ITERS);
+                    double[] unbStat = measureMedianAndRelIqr(jgOps[7], unbWarm, unbRuns);
+                    double[] batStat = null;
+                    System.clearProperty("tinkerpop.tbfs.batched");
+                    batStat = measureMedianAndRelIqr(jgOps[7], Math.min(5, WARMUP_ITERS), TIMED_ITERS);
+                    System.out.printf("TBFS_ABLATION|%d|batchedMs=%.2f|batchedIQR=%.1f%%|unbatchedMs=%.2f|unbatchedIQR=%.1f%%|speedup=%.2fx%n",
+                            flightLimit, batStat[0], batStat[1], unbStat[0], unbStat[1],
+                            unbStat[0] / Math.max(batStat[0], 0.001));
+                    System.out.flush();
+                } finally {
+                    System.clearProperty("tinkerpop.tbfs.batched");
+                }
+            }
         } finally {
             tg.close();
+            jg.close();
             if ("cql".equals(backend)) {
-                try { JanusGraphFactory.drop(jg); } catch (Exception ignored) { jg.close(); }
+                dropCqlKeyspaceOnly(keyspace);
             } else {
-                jg.close();
                 deleteDir(dbDir);
             }
         }
     }
 
     private static JanusGraph openGraph(String backend, File dbDir, String keyspace) {
+        return openGraph(backend, dbDir, keyspace, CQL_HOSTS);
+    }
+
+    private static JanusGraph openGraph(String backend, File dbDir, String keyspace, String[] hosts) {
         if ("cql".equals(backend)) {
-            return JanusGraphFactory.build()
+            JanusGraphFactory.Builder b = JanusGraphFactory.build()
                     .set("storage.backend", "cql")
-                    .set("storage.hostname", "127.0.0.1")
-                    .set("storage.port", 9042)
+                    .set("storage.hostname", hosts)
+                    .set("storage.port", CQL_PORT)
+                    .set("storage.cql.local-datacenter", CQL_DC)
                     .set("storage.cql.keyspace", keyspace)
-                    .set("storage.cql.read-consistency-level", "ONE")
-                    .set("storage.cql.write-consistency-level", "ONE")
-                    .set("cache.db-cache", true)
-                    .set("cache.db-cache-size", 0.25)
-                    .open();
+                    .set("storage.cql.read-consistency-level", CQL_READ_CL)
+                    .set("storage.cql.write-consistency-level", CQL_WRITE_CL)
+                    .set("storage.cql.net.connection-timeout", "30000 ms")
+                    .set("storage.cql.read-timeout", "60000 ms")
+                    .set("cache.db-cache", DB_CACHE)
+                    .set("cache.db-cache-size", 0.25);
+            if (CQL_RF > 1) {
+                b.set("storage.cql.replication-strategy-class", "NetworkTopologyStrategy")
+                 .set("storage.cql.replication-strategy-options", new String[]{CQL_DC, String.valueOf(CQL_RF)});
+            } else {
+                b.set("storage.cql.replication-factor", CQL_RF);
+            }
+            for (int attempt = 1; attempt <= 12; attempt++) {
+                try {
+                    return b.open();
+                } catch (RuntimeException ex) {
+                    Throwable cur = ex;
+                    boolean schemaRace = false;
+                    while (cur != null) {
+                        if (cur.getMessage() != null && cur.getMessage().contains("does not exist")) {
+                            schemaRace = true;
+                            break;
+                        }
+                        cur = cur.getCause();
+                    }
+                    if (!schemaRace || attempt == 12) {
+                        throw ex;
+                    }
+                    waitForSchemaAgreement();
+                    try { Thread.sleep(500L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                }
+            }
         }
         return JanusGraphFactory.build()
                 .set("storage.backend", "berkeleyje")
                 .set("storage.directory", dbDir.getAbsolutePath())
-                .set("cache.db-cache", true)
+                .set("cache.db-cache", DB_CACHE)
                 .set("cache.db-cache-size", 0.25)
                 .open();
     }
 
-    private static void dropCqlKeyspaceIfExists(String keyspace) {
-        try {
-            JanusGraph tmp = openGraph("cql", null, keyspace);
-            JanusGraphFactory.drop(tmp);
+    private static void waitForSchemaAgreement() {
+        com.datastax.oss.driver.api.core.CqlSessionBuilder sb =
+                com.datastax.oss.driver.api.core.CqlSession.builder().withLocalDatacenter(CQL_DC);
+        for (String h : CQL_HOSTS) {
+            sb.addContactPoint(new java.net.InetSocketAddress(h, CQL_PORT));
+        }
+        try (com.datastax.oss.driver.api.core.CqlSession session = sb.build()) {
+            for (int i = 0; i < 60; i++) {
+                if (session.checkSchemaAgreement()) return;
+                Thread.sleep(250L);
+            }
         } catch (Exception ignored) {
         }
     }
 
+    private static void dropCqlKeyspaceOnly(String keyspace) {
+        com.datastax.oss.driver.api.core.CqlSessionBuilder sb =
+                com.datastax.oss.driver.api.core.CqlSession.builder().withLocalDatacenter(CQL_DC);
+        sb.addContactPoint(new java.net.InetSocketAddress(CQL_HOSTS[0], CQL_PORT));
+        try (com.datastax.oss.driver.api.core.CqlSession session = sb.build()) {
+            session.execute("DROP KEYSPACE IF EXISTS " + keyspace);
+            for (int i = 0; i < 60; i++) {
+                if (session.checkSchemaAgreement()) break;
+                Thread.sleep(250L);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void dropCqlKeyspaceIfExists(String keyspace) {
+        dropCqlKeyspaceOnly(keyspace);
+        // On multi-node rings, bootstrap JanusGraph's internal tables on a single coordinator and await
+        // cluster-wide schema agreement before opening the full multi-host JanusGraph session.
+        if (CQL_HOSTS.length > 1) {
+            JanusGraph boot = openGraph("cql", null, keyspace, new String[]{CQL_HOSTS[0]});
+            boot.close();
+            waitForSchemaAgreement();
+        }
+    }
+
     private static double[] measureMedianAndRelIqr(LongSupplier op) {
-        for (int w = 0; w < WARMUP_ITERS; w++) {
+        return measureMedianAndRelIqr(op, WARMUP_ITERS, TIMED_ITERS);
+    }
+
+    private static double[] measureMedianAndRelIqr(LongSupplier op, int warmupIters, int timedIters) {
+        for (int w = 0; w < warmupIters; w++) {
             sink = op.getAsLong();
         }
-        double[] samples = new double[TIMED_ITERS];
-        for (int i = 0; i < TIMED_ITERS; i++) {
+        double[] samples = new double[timedIters];
+        for (int i = 0; i < timedIters; i++) {
             long s = System.nanoTime();
             sink = op.getAsLong();
             samples[i] = (System.nanoTime() - s) / 1_000_000.0;
         }
         Arrays.sort(samples);
-        double median = samples[TIMED_ITERS / 2];
-        double q1 = samples[TIMED_ITERS / 4];
-        double q3 = samples[(3 * TIMED_ITERS) / 4];
+        double median = samples[timedIters / 2];
+        double q1 = samples[timedIters / 4];
+        double q3 = samples[(3 * timedIters) / 4];
         double relIqr = median > 0 ? ((q3 - q1) / median) * 100.0 : 0.0;
         return new double[]{median, relIqr};
     }
