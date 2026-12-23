@@ -19,10 +19,9 @@ if [ -z "$PROJECT_ID" ]; then
 fi
 
 echo "=== Checking regional vCPU quota in $REGION (project: $PROJECT_ID) ==="
-gcloud compute regions describe "$REGION" --format="table(quotas.metric,quotas.limit,quotas.usage)" \
-  | grep -E "METRIC|CPUS|SSD|DISKS_TOTAL_GB" || true
-FREE_CPUS="$(gcloud compute regions describe "$REGION" --format='value(quotas.filter(metric:CPUS).limit,quotas.filter(metric:CPUS).usage)' 2>/dev/null \
-  | awk '{printf "%d", ($1 - $2)}' || echo 999)"
+FREE_CPUS="$(gcloud compute regions describe "$REGION" --format='json(quotas)' \
+  | python3 -c 'import json,sys; qs=json.load(sys.stdin)["quotas"]; c=[q for q in qs if q["metric"]=="CPUS"][0]; print(int(c["limit"]-c["usage"]))')"
+echo "Free vCPUs in $REGION: $FREE_CPUS"
 if [ "$FREE_CPUS" -lt 8 ]; then
   echo "ERROR: Region $REGION only has $FREE_CPUS free vCPUs (need 8 for 4 x $MACHINE_TYPE). Try another ZONE."
   exit 1
@@ -84,7 +83,8 @@ echo "=== Installing Docker on Cassandra nodes and OpenJDK 17 on client (in para
 PIDS=()
 for node in "${PREFIX}-cass-1" "${PREFIX}-cass-2" "${PREFIX}-cass-3"; do
   gcloud compute ssh "$node" "${SSH_OPTS[@]}" --command="
-    sudo apt-get update -qq && sudo apt-get install -y -qq docker.io >/dev/null
+    sudo cloud-init status --wait >/dev/null 2>&1 || true
+    sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io >/dev/null
     sudo systemctl enable --now docker
     sudo usermod -aG docker \$USER
     sudo docker pull -q cassandra:4.1
@@ -93,7 +93,8 @@ for node in "${PREFIX}-cass-1" "${PREFIX}-cass-2" "${PREFIX}-cass-3"; do
 done
 
 gcloud compute ssh "${PREFIX}-client" "${SSH_OPTS[@]}" --command="
-  sudo apt-get update -qq && sudo apt-get install -y -qq openjdk-17-jdk-headless >/dev/null
+  sudo cloud-init status --wait >/dev/null 2>&1 || true
+  sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openjdk-17-jre-headless >/dev/null
   mkdir -p ~/tpop_bench/results
   java -version
 " &

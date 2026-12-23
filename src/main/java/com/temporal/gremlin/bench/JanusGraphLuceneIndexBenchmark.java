@@ -496,11 +496,23 @@ public class JanusGraphLuceneIndexBenchmark {
         }
     }
 
+    private static com.datastax.oss.driver.api.core.CqlSession buildAdminCqlSession() {
+        com.datastax.oss.driver.api.core.config.DriverConfigLoader cfg =
+                com.datastax.oss.driver.api.core.config.DriverConfigLoader.programmaticBuilder()
+                        .withDuration(com.datastax.oss.driver.api.core.config.DefaultDriverOption.REQUEST_TIMEOUT,
+                                java.time.Duration.ofSeconds(30))
+                        .withDuration(com.datastax.oss.driver.api.core.config.DefaultDriverOption.CONTROL_CONNECTION_AGREEMENT_TIMEOUT,
+                                java.time.Duration.ofSeconds(30))
+                        .build();
+        return com.datastax.oss.driver.api.core.CqlSession.builder()
+                .withLocalDatacenter(CQL_DC)
+                .withConfigLoader(cfg)
+                .addContactPoint(new java.net.InetSocketAddress(CQL_HOSTS[0], CQL_PORT))
+                .build();
+    }
+
     private static void dropCqlKeyspaceOnly(String keyspace) {
-        com.datastax.oss.driver.api.core.CqlSessionBuilder sb =
-                com.datastax.oss.driver.api.core.CqlSession.builder().withLocalDatacenter(CQL_DC);
-        sb.addContactPoint(new java.net.InetSocketAddress(CQL_HOSTS[0], CQL_PORT));
-        try (com.datastax.oss.driver.api.core.CqlSession session = sb.build()) {
+        try (com.datastax.oss.driver.api.core.CqlSession session = buildAdminCqlSession()) {
             session.execute("DROP KEYSPACE IF EXISTS " + keyspace);
             for (int i = 0; i < 60; i++) {
                 if (session.checkSchemaAgreement()) break;
@@ -521,12 +533,7 @@ public class JanusGraphLuceneIndexBenchmark {
     private static void dropCqlKeyspaceIfExists(String keyspace, File luceneDir) {
         dropCqlKeyspaceOnly(keyspace);
         if (CQL_HOSTS.length > 1) {
-            com.datastax.oss.driver.api.core.CqlSessionBuilder sb =
-                    com.datastax.oss.driver.api.core.CqlSession.builder().withLocalDatacenter(CQL_DC);
-            for (String h : CQL_HOSTS) {
-                sb.addContactPoint(new java.net.InetSocketAddress(h, CQL_PORT));
-            }
-            try (com.datastax.oss.driver.api.core.CqlSession session = sb.build()) {
+            try (com.datastax.oss.driver.api.core.CqlSession session = buildAdminCqlSession()) {
                 String repl = CQL_RF > 1
                         ? "{'class': 'NetworkTopologyStrategy', '" + CQL_DC + "': " + CQL_RF + "}"
                         : "{'class': 'SimpleStrategy', 'replication_factor': 1}";

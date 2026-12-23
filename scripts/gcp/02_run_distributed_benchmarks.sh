@@ -79,14 +79,16 @@ echo "=== 3. Running OpenSky 500K, 1M, and 5M on 3-node Cassandra (RF=2, LOCAL_Q
 for scale in 500000 1000000 5000000; do
   SKIP_FLAG=""
   [ "$scale" != "500000" ] && SKIP_FLAG="--skip-integrity"
-  echo "--- Scale $scale (warm db-cache=true, batched vs unbatched tBFS) ---"
+  WARM_FLAG="--warmup 2 --runs 5"
+  [ "$scale" = "5000000" ] && WARM_FLAG="--warmup 1 --runs 3"
+  echo "--- Scale $scale (warm db-cache=true, batched vs unbatched tBFS, $WARM_FLAG) ---"
   gcloud compute ssh "${PREFIX}-client" "${SSH_OPTS[@]}" --command="
     cd ~/tpop_bench
     java -Xms12g -Xmx12g -XX:+AlwaysPreTouch -cp 'classes:lib/*' \
       com.temporal.gremlin.bench.JanusGraphPersistentBenchmark \
       --backend cql --hosts '$HOSTS' --rf 2 --dc datacenter1 \
       --read-cl LOCAL_QUORUM --write-cl LOCAL_QUORUM \
-      --db-cache true --compare-unbatched-tbfs $SKIP_FLAG \
+      --db-cache true --compare-unbatched-tbfs $SKIP_FLAG $WARM_FLAG \
       /tmp/tpop_jg $scale
   " | tee "$LOCAL_OUT/gcp_3node_opensky_${scale}_cached.log"
 done
@@ -99,7 +101,7 @@ gcloud compute ssh "${PREFIX}-client" "${SSH_OPTS[@]}" --command="
     --backend cql --hosts '$HOSTS' --rf 2 --dc datacenter1 \
     --read-cl LOCAL_QUORUM --write-cl LOCAL_QUORUM \
     --db-cache false --compare-unbatched-tbfs --skip-integrity \
-    --warmup 5 --runs 11 \
+    --warmup 2 --runs 5 \
     /tmp/tpop_jg 1000000
 " | tee "$LOCAL_OUT/gcp_3node_opensky_1000000_coldcache.log"
 
@@ -110,7 +112,7 @@ gcloud compute ssh "${PREFIX}-client" "${SSH_OPTS[@]}" --command="
     com.temporal.gremlin.bench.JanusGraphLuceneIndexBenchmark \
     --hosts '$HOSTS' --rf 2 --dc datacenter1 \
     --read-cl LOCAL_QUORUM --write-cl LOCAL_QUORUM \
-    --warmup 10 --runs 11 --max-est-hits 30000 500000
+    --warmup 2 --runs 5 --max-est-hits 30000 500000
 " | tee "$LOCAL_OUT/gcp_3node_lucene_sampled_500k.log"
 
 echo "=== ALL GCP DISTRIBUTED BENCHMARKS COMPLETE! Logs saved in $LOCAL_OUT ==="
